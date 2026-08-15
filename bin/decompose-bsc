@@ -1,0 +1,99 @@
+#!<home>/papers-net/.venv/bin/python
+"""One-time migration: decompose BSC into 3 sub-directors.
+
+Before: BSC has one director (== master) carrying ~25 packets across faz1
+(postulates), faz2 (perturbations), faz3 (relic abundance). Master is overloaded.
+
+After:
+  master                      — pure apex strategist (no longer BSC director)
+  bsc-postulates              — handles postulates, lemmas, derivations
+  bsc-perturbations           — handles faz2: CMB ISW, BAO, falsifiability, section
+  bsc-relic                   — handles faz3: 6 mechanisms, verdict, gauge questions
+
+Existing BSC packets are re-assigned to the appropriate sub-director by phase.
+
+Idempotent: safe to re-run.
+"""
+from __future__ import annotations
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db
+
+
+SUB_DIRECTORS = [
+    ("bsc-postulates",     "Postulates A1-A4, lemmas, first-principles derivations"),
+    ("bsc-perturbations",  "Faz 2: linear perturbation, CMB ISW, BAO, falsifiability, observational tests"),
+    ("bsc-relic",          "Faz 3: relic abundance survey, 6 mechanisms, gauge-vs-physical, verdict"),
+]
+
+
+def classify_phase(phase: str, title: str) -> str:
+    """Map an existing BSC packet's phase/title to a sub-director."""
+    p = (phase or "").lower()
+    t = (title or "").lower()
+    if any(k in p for k in ("postulate", "lemma", "faz1", "derivation")):
+        return "bsc-postulates"
+    if any(k in t for k in ("lemma", "uniqueness", "möbius", "mobius", "pinney-ermakov",
+                             "bohlin", "involution", "first-principles")):
+        return "bsc-postulates"
+    if "faz2" in p or any(k in t for k in ("cmb", "isw", "bao", "perturbation",
+                                            "falsifiability", "ranked", "draft latex section 6")):
+        return "bsc-perturbations"
+    # default everything else (faz3, relic, gauge, ckn, etc.) → relic
+    return "bsc-relic"
+
+
+def main():
+    db.init()
+
+    print("=== seeding 3 BSC sub-directors + critics ===")
+    for paper_id, goal in SUB_DIRECTORS:
+        db.upsert_director(paper_id, "claude_sub:fresh_opus",
+                           role="director", goal=goal)
+        db.upsert_director(f"{paper_id}-critic", "claude_sub:fresh_opus",
+                           role="critic",
+                           goal=f"find weakest claim in {paper_id} and refute")
+        print(f"  + {paper_id} (director + critic)")
+
+    print("\n=== reassigning existing BSC packets to sub-directors ===")
+    counts = {sd[0]: 0 for sd in SUB_DIRECTORS}
+    with db.conn() as c:
+        rows = c.execute(
+            "SELECT id, paper, phase, title FROM packets "
+            "WHERE paper='bsc' AND status NOT IN ('archived','failed')"
+        ).fetchall()
+        for r in rows:
+            sub = classify_phase(r["phase"], r["title"])
+            # We re-assign by changing the `paper` field — sub-director owns it
+            c.execute(
+                "UPDATE packets SET paper=?, updated_at=? WHERE id=?",
+                (sub, db.now(), r["id"]),
+            )
+            counts[sub] += 1
+            print(f"  {r['id'][:42]:42} (faz={r['phase'] or '_':18}) → {sub}")
+
+    print(f"\n=== reassignment summary ===")
+    for sd, n in counts.items():
+        print(f"  {sd:20} {n} packets")
+
+    # The legacy `bsc` director row is now empty — set to scavenger so it
+    # doesn't keep ticking. Master no longer represents BSC; master is pure
+    # apex strategist. (We keep the row for rollback safety.)
+    print("\n=== updating legacy bsc director → scavenger (master is now apex only) ===")
+    with db.conn() as c:
+        c.execute(
+            "UPDATE directors SET status='sleep', "
+            "goal='LEGACY — split into bsc-postulates/perturbations/relic on 2026-05-03', "
+            "updated_at=? WHERE paper IN ('bsc', 'bsc-critic')",
+            (db.now(),),
+        )
+    print("  bsc + bsc-critic → status=sleep")
+
+    print("\ndone. dispatcher will tick the new sub-directors on the next cycle.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,246 @@
+#!<home>/papers-net/.venv/bin/python
+"""Dispatch worker. One-shot: claims pending or primary_done packets, runs them,
+writes results, updates status. Called by systemd timer or manually.
+
+Status flow: pending → running → primary_done → verifying → verified|conflict|failed
+"""
+import argparse
+import os
+import sys
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db, providers, discussion, utils  # noqa: E402
+
+
+def load_env() -> None:
+    env_path = ROOT / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def read_packet_prompt(prompt_path: str) -> tuple[str, str]:
+    import frontmatter
+    post = frontmatter.load(ROOT / prompt_path)
+    return post.metadata.get("system_prompt", ""), post.content
+
+
+def write_finding(packet_id: str, role: str, idx: int, target: str,
+                  paper: str, phase: str, text: str) -> str:
+    safe_target = target.replace(":", "-").replace("/", "-")
+    rel = f"findings/{paper}/{phase or '_'}/{packet_id}-{role}-{idx}-{safe_target}.md"
+    p = ROOT / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    header = f"# {packet_id} :: {role}#{idx} :: {target}\n\n"
+    p.write_text(header + text)
+    return rel
+
+
+def run_primary(packet, log) -> bool:
+    if packet["type"] == "discussion":
+        return discussion.run_discussion(packet, write_finding, log)
+    pid = packet["id"]
+    target = packet["assigned_to"]
+    log(f"[primary] {pid} → {target}")
+    db.set_status(pid, "running")
+    started = db.now()
+    prov, model = target.split(":", 1)
+    try:
+        system, user = read_packet_prompt(packet["prompt_path"])
+        upstream = utils.gather_upstream_context(packet)
+        if upstream:
+            user = upstream + user
+        result = providers.call(target, system, user)
+        rel = write_finding(pid, "primary", 0, target,
+                            packet["paper"], packet["phase"], result["text"])
+        db.add_run(pid, "primary", prov, model,
+                   status="success", result_path=rel,
+                   cost_usd=result["cost_usd"],
+                   duration_sec=result["duration_sec"],
+                   tokens_in=result.get("tokens_in", 0),
+                   tokens_out=result.get("tokens_out", 0),
+                   started_at=started)
+        db.set_status(pid, "primary_done")
+        log(f"  ok primary in {result['duration_sec']}s cost=${result['cost_usd']:.4f}")
+        return True
+    except Exception as e:
+        traceback.print_exc()
+        db.add_run(pid, "primary", prov, model,
+                   status="failed", error=str(e)[:1000],
+                   started_at=started)
+        if packet["attempts"] >= 2:
+            db.set_status(pid, "failed")
+            log(f"  fail primary permanently: {e}")
+        else:
+            db.set_status(pid, "pending")
+            log(f"  fail primary (retry): {e}")
+        return False
+
+
+def run_verifies(packet, log) -> bool:
+    pid = packet["id"]
+    verifiers = [v.strip() for v in (packet["verify_by"] or "").split(",") if v.strip()]
+    if not verifiers:
+        db.set_status(pid, "verified")
+        log(f"[verify] {pid} no verifiers → verified")
+        return True
+    db.set_status(pid, "verifying")
+    primary_run = next(
+        (r for r in db.runs_for(pid)
+         if r["role"] == "primary" and r["status"] == "success"),
+        None,
+    )
+    if not primary_run or not primary_run["result_path"]:
+        log(f"  fail {pid}: no primary result")
+        db.set_status(pid, "failed")
+        return False
+    primary_text = (ROOT / primary_run["result_path"]).read_text()
+    _, user_packet = read_packet_prompt(packet["prompt_path"])
+    upstream = utils.gather_upstream_context(packet)
+    if upstream:
+        user_packet = upstream + user_packet
+    verify_system = (
+        "You are an independent verifier. Do NOT trust the primary's result; "
+        "re-derive from scratch when possible. Be precise. If you cannot "
+        "verify, say so explicitly. Do not be sycophantic. Your verdict word "
+        "(AGREE / PARTIAL / DISAGREE) MUST appear at the top of your reply, "
+        "alone on a line — the orchestrator parses it to gate the packet."
+    )
+    verify_user = (
+        f"{user_packet}\n\n---\n\n"
+        f"An independent agent ({primary_run['provider']}:{primary_run['model']}) "
+        f"produced the following result:\n\n"
+        f"```\n{primary_text}\n```\n\n"
+        f"Independently re-derive / re-check. Report, in this order:\n"
+        f"1. **Verdict** on its own first line: AGREE / PARTIAL / DISAGREE.\n"
+        f"2. Errors or discrepancies you found (if any).\n"
+        f"3. Your own short derivation or justification.\n"
+    )
+    all_ok = True
+    verdicts: list[str] = []
+    for idx, target in enumerate(verifiers, 1):
+        log(f"[verify {idx}/{len(verifiers)}] {pid} → {target}")
+        started = db.now()
+        prov, model = target.split(":", 1)
+        try:
+            result = providers.call(target, verify_system, verify_user)
+            verdict = utils.parse_verdict(result["text"])
+            verdicts.append(verdict)
+            rel = write_finding(pid, "verify", idx, target,
+                                packet["paper"], packet["phase"], result["text"])
+            db.add_run(pid, "verify", prov, model,
+                       status="success", result_path=rel,
+                       cost_usd=result["cost_usd"],
+                       duration_sec=result["duration_sec"],
+                       tokens_in=result.get("tokens_in", 0),
+                       tokens_out=result.get("tokens_out", 0),
+                       started_at=started)
+            log(f"  ok verify {idx} verdict={verdict}")
+        except Exception as e:
+            traceback.print_exc()
+            db.add_run(pid, "verify", prov, model,
+                       status="failed", error=str(e)[:1000],
+                       started_at=started)
+            log(f"  fail verify {idx}: {e}")
+            verdicts.append("error")
+            all_ok = False
+
+    # Verification gate — any non-AGREE verdict ⇒ conflict, not verified.
+    # This is the audit's #1 finding: the previous gate only checked whether
+    # the verifier API call succeeded, ignoring its verdict.
+    if not all_ok:
+        db.set_status(pid, "conflict")
+        log(f"  → conflict (call failures): verdicts={verdicts}")
+        return False
+    if any(v in ("partial", "disagree") for v in verdicts):
+        db.set_status(pid, "conflict")
+        log(f"  → conflict: verdicts={verdicts}")
+        return False
+    db.set_status(pid, "verified")
+    log(f"  → verified: verdicts={verdicts}")
+    return True
+
+
+def read_power_profile() -> str:
+    f = ROOT / "state" / "power-profile"
+    if not f.exists():
+        return "night"
+    val = f.read_text().strip()
+    if val == "idle":
+        return "night"
+    return val if val in {"night", "shared", "paused"} else "night"
+
+
+SHARED_MEM_THRESHOLD_MB = 2048  # below this, shared mode skips a cycle
+
+
+def available_memory_mb() -> int:
+    """Best-effort MemAvailable reading from /proc/meminfo."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 99999  # if unknown, allow dispatch
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, default=3)
+    ap.add_argument("--phase", choices=["primary", "verify", "both"], default="both")
+    args = ap.parse_args()
+
+    load_env()
+    db.init()
+
+    log_path = ROOT / "logs" / f"dispatch-{datetime.utcnow().strftime('%Y-%m-%d')}.log"
+    log_path.parent.mkdir(exist_ok=True)
+    log_f = open(log_path, "a")
+
+    def log(msg: str):
+        line = f"{db.now()} {msg}"
+        print(line)
+        log_f.write(line + "\n")
+        log_f.flush()
+
+    profile = read_power_profile()
+    if profile == "paused":
+        log("power profile: paused — exiting")
+        log_f.close()
+        return
+
+    # Shared = "I'm using the computer" → only run if there's spare memory.
+    # Reason: a heavy local subprocess could OOM-kill the user's foreground
+    # work. We don't filter by provider — token cost isn't the issue here.
+    if profile == "shared":
+        avail = available_memory_mb()
+        if avail < SHARED_MEM_THRESHOLD_MB:
+            log(f"shared mode: {avail}MB free < {SHARED_MEM_THRESHOLD_MB}MB threshold — skipping")
+            log_f.close()
+            return
+        log(f"shared mode: {avail}MB free, dispatching")
+
+    if args.phase in ("primary", "both"):
+        for p in db.claim_pending(args.limit):
+            run_primary(p, log)
+    if args.phase in ("verify", "both"):
+        for p in db.packets_needing_verify(args.limit):
+            run_verifies(p, log)
+
+    log_f.close()
+
+
+if __name__ == "__main__":
+    main()

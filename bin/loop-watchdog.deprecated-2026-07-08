@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+# DEPRECATED 2026-07-08: targets papers-loop.service which was deprecated 2026-05-10;
+# restart-after-quota also flipped power-profile to night (removes RAM guard). Resume path = the 6 papers-*.timers.
+"""papers-loop silent-hang watchdog.
+
+Detects the failure mode where papers-loop.service is `active` and
+heartbeats fire, but `_drain_pools_parallel` has been blocked on a hung
+provider call (no [primary]/[verify]/spawn line in 15+ min) while there
+is workable queue depth. Auto-restarts the loop service in that case.
+"""
+import datetime as dt
+import glob
+import re
+import sqlite3
+import subprocess
+from pathlib import Path
+
+ROOT = Path("<home>/papers-net")
+LOG_DIR = ROOT / "logs"
+WATCHDOG_LOG = LOG_DIR / "watchdog.log"
+STALL_MIN = 15  # productive-line silence threshold
+
+PRODUCTIVE = re.compile(
+    r'\[(primary|verify|director|critic|master|periodic-brain)\]'
+    r'|\bspawn ✓|\bok primary|\bok verify|\bok r\d+'
+)
+TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})')
+
+
+def now_utc():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def watchlog(msg: str) -> None:
+    line = f"{now_utc().isoformat(timespec='seconds')} {msg}\n"
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(WATCHDOG_LOG, "a") as f:
+        f.write(line)
+    print(line, end="")
+
+
+def is_active() -> bool:
+    r = subprocess.run(
+        ["systemctl", "--user", "is-active", "papers-loop.service"],
+        capture_output=True, text=True, timeout=5,
+    )
+    return r.stdout.strip() == "active"
+
+
+def latest_log() -> Path | None:
+    logs = sorted(glob.glob(str(LOG_DIR / "loop-*.log")))
+    return Path(logs[-1]) if logs else None
+
+
+def last_productive_age_sec(logpath: Path | None) -> float | None:
+    if not logpath or not logpath.exists():
+        return None
+    with open(logpath, "rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - 80000))
+        tail = f.read().decode("utf-8", "replace").splitlines()
+    for line in reversed(tail):
+        if PRODUCTIVE.search(line):
+            m = TS_RE.match(line)
+            if m:
+                try:
+                    t = dt.datetime.fromisoformat(m.group(1)).replace(
+                        tzinfo=dt.timezone.utc
+                    )
+                    return (now_utc() - t).total_seconds()
+                except Exception:
+                    pass
+    return None
+
+
+def has_workable_queue() -> bool:
+    """True if there's any packet that worker drain could reasonably touch."""
+    try:
+        with sqlite3.connect(str(ROOT / "state.db"), timeout=5) as c:
+            n = c.execute(
+                "SELECT COUNT(*) FROM packets "
+                "WHERE status IN ('pending','running','primary_done','verifying') "
+                "AND archived_at IS NULL"
+            ).fetchone()[0]
+            return n > 0
+    except Exception as e:
+        watchlog(f"db check error: {e}")
+        return False
+
+
+def restart() -> None:
+    watchlog("restarting papers-loop.service")
+    subprocess.run(
+        ["systemctl", "--user", "restart", "papers-loop.service"],
+        timeout=30,
+    )
+
+
+def main() -> None:
+    if not is_active():
+        watchlog("loop NOT active -> restart")
+        restart()
+        return
+
+    age = last_productive_age_sec(latest_log())
+    workable = has_workable_queue()
+
+    if age is None:
+        if workable:
+            watchlog(f"no productive log line found AND workable queue -> restart")
+            restart()
+        return
+
+    if age > STALL_MIN * 60 and workable:
+        watchlog(
+            f"STALL detected: last productive line {age:.0f}s ago "
+            f"(threshold {STALL_MIN*60}s), workable queue exists -> restart"
+        )
+        restart()
+    # Otherwise: silent, healthy. Don't spam log.
+
+
+if __name__ == "__main__":
+    main()

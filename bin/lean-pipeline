@@ -1,0 +1,121 @@
+#!<home>/papers-net/.venv/bin/python
+"""Lean iron-clad pipeline — extract theorem statements from a paper's
+verified findings, draft Lean skeletons via LLM, type-check.
+
+Reference: Jiang et al. "Draft, Sketch, and Prove" arXiv:2210.12283.
+
+Pipeline:
+  1. Pull verified `compute` packets from the chosen paper (recent N).
+  2. For each, extract the theorem-like claim from the primary finding text
+     (LLM picks the strongest statement).
+  3. Ask claude_sub:fresh_opus to produce a Lean 4 skeleton (theorem stmt
+     with `sorry` proof body — type-only check).
+  4. Run `lean` on the skeleton; report which paper claims at minimum
+     type-check (their statements are well-formed Lean 4 propositions).
+  5. Persist results to master_decisions for audit.
+
+Usage:
+  bin/lean-pipeline <paper>             # default 5 most-recent verified
+  bin/lean-pipeline pe --limit 8        # 8 packets
+  bin/lean-pipeline a --use-mathlib     # under the mathlib project
+"""
+from __future__ import annotations
+
+import argparse, json, sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from lib import db, lean_check, providers, brains, worker  # noqa: E402
+
+
+SKELETON_SYSTEM = (
+    "You are converting an informal mathematical theorem statement into a "
+    "Lean 4 skeleton. Output ONLY a Lean 4 source block: necessary imports "
+    "(only Init/Mathlib if requested), theorem statement, `:= by sorry` "
+    "as the proof body. Goal: the kernel must accept the STATEMENT (well-"
+    "typed proposition). Keep it short — 5-15 lines. Do NOT attempt the "
+    "proof; we only check well-typedness.\n\n"
+    "Output a SINGLE ```lean fenced block."
+)
+
+
+def extract_lean_block(text: str) -> str | None:
+    import re
+    m = re.search(r"```lean\s*\n(.*?)```", text, re.DOTALL)
+    return m.group(1).strip() if m else None
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("paper")
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--use-mathlib", action="store_true")
+    p.add_argument("--coder-model", default="claude_sub:fresh_opus")
+    args = p.parse_args()
+
+    worker.load_env()
+    PAPERS = ROOT / "papers" / args.paper
+    if not PAPERS.is_dir() and not (ROOT / "papers" / f"{args.paper}").is_symlink():
+        print(f"warning: papers/{args.paper} not found, continuing anyway")
+
+    with db.conn() as c:
+        rows = c.execute(
+            "SELECT id, title FROM packets "
+            "WHERE paper=? AND status='verified' AND type='compute' "
+            "AND archived_at IS NULL "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (args.paper, args.limit),
+        ).fetchall()
+    if not rows:
+        print(f"no verified compute packets for paper={args.paper}")
+        return 0
+
+    print(f"# Lean pipeline: {len(rows)} packets from paper={args.paper}")
+    accepted = 0
+    rejected = 0
+    for r in rows:
+        pid, title = r["id"], r["title"]
+        # primary finding text
+        with db.conn() as c:
+            run = c.execute(
+                "SELECT result_path FROM runs WHERE packet_id=? AND role='primary' "
+                "AND status='success' ORDER BY id DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+        if not run:
+            print(f"  - {pid}: no primary text — skip"); continue
+        text = (ROOT / run["result_path"]).read_text()[:3000]
+
+        user = (
+            f"## paper claim\n{title}\n\n"
+            f"## context (worker primary excerpt)\n{text}\n\n"
+            f"Produce the Lean 4 skeleton per the schema."
+        )
+        try:
+            result = providers.call(args.coder_model, SKELETON_SYSTEM, user)
+        except Exception as e:
+            print(f"  - {pid[:60]}: LLM call failed: {e}")
+            continue
+        lean_src = extract_lean_block(result.get("text", ""))
+        if not lean_src:
+            print(f"  - {pid[:60]}: no Lean fence in coder output")
+            continue
+        check = lean_check.check_source(
+            lean_src, use_mathlib=args.use_mathlib, target=pid,
+        )
+        if check.accepted:
+            accepted += 1
+            tag = "✓ TYPE-CHECKS" + (" (with sorry)" if check.has_sorry else "")
+            print(f"  {tag}  {title[:80]}")
+        else:
+            rejected += 1
+            print(f"  ✗ REJECTED  {title[:80]}")
+            print(f"      note: {check.note[:160]}")
+
+    print()
+    print(f"# summary: accepted={accepted}/{len(rows)}, rejected={rejected}")
+    return 0 if rejected == 0 else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

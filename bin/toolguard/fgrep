@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""toolguard shim — guarded grep/egrep/fgrep/rg/ugrep for papers-net subagents.
+
+This directory is prepended to PATH by lib/toolguard.guarded_env() for every
+external CLI papers-net spawns (claude / codex / agy). Any grep-family
+invocation in that process tree resolves here instead of the real binary and
+gets:
+
+  1. pattern-complexity guard — patterns whose bounded-repetition windows on
+     broad atoms total > 100 chars (e.g. the 2026-07-04 runaway
+     `.{0,600}true cross.{0,400}`) are REJECTED with exit 2 and a
+     fixed-string fallback hint. TOOLGUARD_ALLOW=1 bypasses the reject
+     (caps below still apply).
+  2. wall-clock timeout — `timeout -k 5 $TOOLGUARD_TIMEOUT` (default 30s).
+  3. memory ceiling — `prlimit --data=$TOOLGUARD_MEM_MB` (default 1024 MB);
+     a regex engine ballooning its heap dies with ENOMEM instead of eating
+     the box.
+  4. transcript exclusion — Claude Code agent transcripts
+     (agent-*.jsonl / */subagents/*) are never legitimate papers-net search
+     targets; explicit file args matching them are dropped and recursive
+     searches get an exclude glob.
+
+Symlinked as: grep egrep fgrep rg ugrep
+"""
+import fnmatch
+import os
+import sys
+
+SELF_DIR = os.path.dirname(os.path.realpath(__file__))          # …/bin/toolguard
+ROOT = os.path.dirname(os.path.dirname(SELF_DIR))               # …/papers-net
+sys.path.insert(0, ROOT)
+from lib.toolguard import pattern_risk, longest_literal  # noqa: E402
+
+TOOL = os.path.basename(sys.argv[0])
+ARGS = sys.argv[1:]
+
+TIMEOUT = os.environ.get("TOOLGUARD_TIMEOUT", "30")
+MEM_MB = int(os.environ.get("TOOLGUARD_MEM_MB", "1024"))
+ALLOW = os.environ.get("TOOLGUARD_ALLOW") == "1"
+
+# Options that take a SEPARATE value argument (so we don't mistake the value
+# for a pattern/file). Best-effort per tool; a miss only weakens positional
+# classification, never the timeout/memory caps.
+VALUE_FLAGS = {
+    "grep":  {"-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D",
+              "--include", "--exclude", "--exclude-dir", "--exclude-from",
+              "--label", "--binary-files", "--max-count"},
+    "ugrep": {"-e", "-f", "-m", "-A", "-B", "-C", "-D", "-d", "-t", "-N",
+              "-M", "-J", "-K", "--include", "--exclude", "--exclude-dir",
+              "--max-count"},
+    "rg":    {"-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "-j",
+              "-M", "-E", "--regexp", "--file", "--glob", "--iglob",
+              "--type", "--type-not", "--max-count", "--max-columns",
+              "--max-filesize", "--max-depth", "--threads", "--encoding",
+              "--colors", "--context-separator", "--field-context-separator",
+              "--field-match-separator", "--path-separator", "--pre",
+              "--pre-glob", "--sort", "--sortr", "--ignore-file"},
+}
+VALUE_FLAGS["egrep"] = VALUE_FLAGS["fgrep"] = VALUE_FLAGS["grep"]
+
+FIXED_STRING_TOOL = TOOL == "fgrep"
+
+
+def real_binary(name: str) -> str | None:
+    """First executable named `name` on PATH that is NOT this shim dir."""
+    for d in os.environ.get("PATH", "/usr/bin:/bin").split(":"):
+        if not d:
+            continue
+        try:
+            if os.path.realpath(d) == SELF_DIR:
+                continue
+        except OSError:
+            continue
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def is_transcript(path: str) -> bool:
+    base = os.path.basename(path)
+    return (fnmatch.fnmatch(base, "agent-*.jsonl")
+            or "/subagents/" in path
+            or path.rstrip("/").endswith("/subagents"))
+
+
+def classify(args: list[str]):
+    """Split argv into (patterns, positional file args + their indices)."""
+    vf = VALUE_FLAGS.get(TOOL, set())
+    patterns: list[str] = []
+    positionals: list[tuple[int, str]] = []
+    fixed = FIXED_STRING_TOOL
+    i = 0
+    no_more_opts = False
+    while i < len(args):
+        a = args[i]
+        if not no_more_opts and a == "--":
+            no_more_opts = True
+        elif not no_more_opts and a.startswith("-") and a != "-":
+            if a in ("-F", "--fixed-strings"):
+                fixed = True
+            if a in ("-e", "--regexp") and i + 1 < len(args):
+                patterns.append(args[i + 1])
+                i += 2
+                continue
+            if a.startswith("--regexp="):
+                patterns.append(a.split("=", 1)[1])
+            elif "=" not in a and a in vf and i + 1 < len(args):
+                i += 2
+                continue
+        else:
+            positionals.append((i, a))
+        i += 1
+    if not patterns and positionals:
+        # first positional is the pattern (grep/rg/ugrep convention)
+        patterns.append(positionals[0][1])
+        positionals = positionals[1:]
+    return patterns, positionals, fixed
+
+
+def main() -> int:
+    patterns, positionals, fixed = classify(ARGS)
+
+    # 1. pattern-complexity guard (regex tools only; -F is inherently safe).
+    #    Checked BEFORE resolving the real binary: a dangerous pattern must be
+    #    rejected with the informative exit-2 message even when the tool
+    #    itself isn't installed (e.g. ugrep — the 4 Jul engine — has no
+    #    system binary here; only Claude Code's bundled copy existed).
+    if not fixed and not ALLOW:
+        for pat in patterns:
+            reason = pattern_risk(pat)
+            if reason:
+                lit = longest_literal(pat)
+                hint = (f" — safe fallback: {TOOL} -F {lit!r}" if len(lit) >= 4
+                        else "")
+                sys.stderr.write(
+                    f"[toolguard] REJECTED pattern {pat!r}: {reason}. "
+                    f"Use a fixed string or narrower windows{hint}\n")
+                return 2
+
+    real = real_binary(TOOL)
+    if real is None:
+        sys.stderr.write(f"[toolguard] no real '{TOOL}' binary found on PATH\n")
+        return 127
+
+    # 4. transcript exclusion — drop explicit agent-transcript targets
+    drop_idx = set()
+    for idx, p in positionals:
+        if is_transcript(p):
+            sys.stderr.write(
+                f"[toolguard] skipping transcript target {p!r} "
+                f"(agent-*.jsonl / subagents are out of search scope)\n")
+            drop_idx.add(idx)
+    had_files = bool(positionals)
+    kept_args = [a for i, a in enumerate(ARGS) if i not in drop_idx]
+    remaining_files = [p for i, p in positionals if i not in drop_idx]
+    if had_files and not remaining_files and drop_idx:
+        # every explicit target was a transcript — nothing legitimate left
+        return 1  # grep convention: no match
+
+    # recursive-search exclusion glob
+    if TOOL in ("grep", "egrep", "fgrep", "ugrep"):
+        kept_args = ["--exclude=agent-*.jsonl"] + kept_args
+    elif TOOL == "rg":
+        kept_args = ["--glob", "!agent-*.jsonl"] + kept_args
+
+    # 2.+3. timeout + memory ceiling around the real binary
+    cmd = ["/usr/bin/timeout", "-k", "5", TIMEOUT]
+    if os.path.exists("/usr/bin/prlimit"):
+        cmd += ["/usr/bin/prlimit", f"--data={MEM_MB * 1024 * 1024}", "--"]
+    cmd += [real] + kept_args
+    os.execv(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

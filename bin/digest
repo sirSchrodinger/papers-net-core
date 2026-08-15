@@ -1,0 +1,173 @@
+#!<home>/papers-net/.venv/bin/python
+"""6-hourly status digest → email.
+
+Compact dashboard-style snapshot the user can read on their phone:
+  - what's running, what's queued, what conflicted
+  - per-paper progress (verified / total)
+  - new gems pinned in last 6h
+  - recent referee verdicts (if any)
+  - mailbox highlights (master-level decisions)
+  - usage utilization across providers
+
+Idempotent — safe to run anytime. Skips empty digests (no activity = no email).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db, notify, usage   # noqa: E402
+
+WINDOW_HOURS = 6
+
+
+def main():
+    db.init()
+    now = dt.datetime.now(dt.timezone.utc)
+    cutoff = (now - dt.timedelta(hours=WINDOW_HOURS)).isoformat(timespec="seconds")
+
+    with db.conn() as c:
+        runs = c.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd),0) AS cost "
+            "FROM runs WHERE started_at >= ?", (cutoff,)
+        ).fetchone()
+        spawns = c.execute(
+            "SELECT COUNT(*) AS n FROM packets WHERE created_at >= ?", (cutoff,)
+        ).fetchone()["n"]
+        verified_new = c.execute(
+            "SELECT COUNT(*) AS n FROM packets WHERE status='verified' AND updated_at >= ?",
+            (cutoff,),
+        ).fetchone()["n"]
+        conflicts_new = c.execute(
+            "SELECT COUNT(*) AS n FROM packets WHERE status='conflict' AND updated_at >= ?",
+            (cutoff,),
+        ).fetchone()["n"]
+        # current state
+        running = c.execute("SELECT COUNT(*) AS n FROM packets WHERE status='running'").fetchone()["n"]
+        pending = c.execute("SELECT COUNT(*) AS n FROM packets WHERE status='pending'").fetchone()["n"]
+        # per paper
+        per_paper = c.execute(
+            "SELECT paper, status, COUNT(*) AS n FROM packets "
+            "WHERE status NOT IN ('archived','failed') "
+            "GROUP BY paper, status ORDER BY paper, status"
+        ).fetchall()
+        # gems pinned in window
+        gems_new = c.execute(
+            "SELECT id, paper, title, gem_note FROM packets "
+            "WHERE is_gem=1 AND gem_pinned_at >= ? ORDER BY gem_pinned_at DESC", (cutoff,)
+        ).fetchall()
+        # referee reports in window
+        referees = c.execute(
+            "SELECT id, scope, generated_at, content FROM reports "
+            "WHERE scope LIKE 'referee:%' AND generated_at >= ? ORDER BY id DESC LIMIT 5",
+            (cutoff,),
+        ).fetchall()
+        # master decisions in window (priority signals)
+        master_msgs = c.execute(
+            "SELECT ts, decision_type, target, reasoning FROM master_decisions "
+            "WHERE ts >= ? AND decision_type IN "
+            "('strategist_set_policy','master_tick','master_spawn_director') "
+            "ORDER BY ts DESC LIMIT 6",
+            (cutoff,),
+        ).fetchall()
+        # recent strategist policy
+        policy_row = c.execute(
+            "SELECT rationale, paper_focus, set_at FROM strategist_policy "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+
+    # If nothing happened, still send a heartbeat so user knows system is alive
+    has_activity = runs["n"] or spawns or verified_new or conflicts_new or len(gems_new) or len(referees)
+    snap = usage.snapshot()
+
+    # Build text body
+    lines = [
+        f"papers-net — {WINDOW_HOURS}h digest · {now.strftime('%Y-%m-%d %H:%M UTC')}",
+        "=" * 60, "",
+        f"Activity (last {WINDOW_HOURS}h):",
+        f"  • runs            : {runs['n']}",
+        f"  • cost (api-equiv): ${runs['cost']:.3f}",
+        f"  • new packets     : {spawns}",
+        f"  • verified        : {verified_new}",
+        f"  • conflict        : {conflicts_new}",
+        f"  • gems pinned     : {len(gems_new)}",
+        f"  • referee reports : {len(referees)}",
+        "",
+        f"Right now:",
+        f"  • running   : {running}",
+        f"  • pending   : {pending}",
+        "",
+        "Per-paper status (active packets only):",
+    ]
+    by = {}
+    for r in per_paper:
+        by.setdefault(r["paper"], {})[r["status"]] = r["n"]
+    for paper, sts in sorted(by.items()):
+        bits = "  ".join(f"{n} {s}" for s, n in sts.items())
+        lines.append(f"  {paper:24} {bits}")
+
+    if gems_new:
+        lines += ["", "◆ New gems pinned:"]
+        for g in gems_new:
+            lines.append(f"  - [{g['paper']}] {g['title'][:80]}")
+            if g["gem_note"]:
+                lines.append(f"      note: {g['gem_note'][:100]}")
+
+    if referees:
+        lines += ["", "Referee reports:"]
+        for r in referees:
+            paper = r["scope"].replace("referee:", "")
+            verdict = "?"
+            for ln in (r["content"] or "").splitlines():
+                s = ln.strip().upper()
+                if s in ("ACCEPT", "MINOR REVISION", "MAJOR REVISION", "REJECT"):
+                    verdict = s; break
+            lines.append(f"  - {paper:24} verdict={verdict}  (report #{r['id']})")
+
+    if master_msgs:
+        lines += ["", "Strategist / master decisions:"]
+        for m in master_msgs:
+            lines.append(f"  - {m['ts'][11:19]} {m['decision_type']:24} {(m['target'] or '')[:30]}")
+            r = (m["reasoning"] or "")[:160].replace("\n", " ")
+            if r: lines.append(f"      {r}")
+
+    if policy_row:
+        lines += ["", "Current strategist policy:"]
+        try:
+            pf = json.loads(policy_row["paper_focus"])
+            focus_str = ", ".join(f"{k}={v}" for k,v in sorted(pf.items()) if v != 1.0)
+            lines.append(f"  paper_focus: {focus_str or 'balanced'}")
+        except Exception:
+            pass
+        lines.append(f"  rationale: {(policy_row['rationale'] or '')[:300]}")
+
+    lines += ["", "Provider utilization:"]
+    for prov, info in snap.items():
+        u = info["utilization"]
+        bar = "█"*int(u*10) + "░"*max(0, 10-int(u*10))
+        flag = "" if info["state"] == "ok" else f"  ⚠ {info['state']}"
+        lines.append(f"  {prov:12} {bar} {u*100:5.1f}%{flag}")
+
+    lines += ["", "—", "Open dashboard: http://localhost:9876/"]
+    body = "\n".join(lines)
+
+    if not has_activity:
+        # Still useful to send heartbeat (tells user system is up & idle)
+        subject = f"papers-net · {WINDOW_HOURS}h heartbeat (idle)"
+    else:
+        subject = (f"papers-net · {WINDOW_HOURS}h digest · "
+                   f"{verified_new}✓ / {conflicts_new}× / {spawns} new")
+        if gems_new: subject += f" · {len(gems_new)}◆"
+
+    print(f"sending digest: {subject}")
+    res = notify.send_email(subject, body)
+    print("result:", res)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,54 @@
+#!<home>/papers-net/.venv/bin/python
+"""Lean iron-clad theorem certifier (selective use).
+
+Usage:
+  bin/lean-check <file.lean>         # type-check a Lean file
+  bin/lean-check --skeleton "<thm>"  # wrap a statement with `sorry` and type-check
+  bin/lean-check --mathlib <file>    # use the mathlib-attached project at ~/papers-net/lean
+
+Reference: Jiang DSP 2210.12283 + LeanDojo 2306.15626 + AlphaProof IMO 2024.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import lean_check  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("source", nargs="?", help="Path to .lean file")
+    p.add_argument("--skeleton", default=None,
+                   help="Inline theorem statement; we wrap with `sorry`")
+    p.add_argument("--mathlib", action="store_true",
+                   help="Run under the mathlib-attached project")
+    p.add_argument("--timeout", type=int, default=60)
+    args = p.parse_args()
+
+    if args.skeleton:
+        src = lean_check.make_skeleton(args.skeleton)
+        res = lean_check.check_source(src, use_mathlib=args.mathlib,
+                                      timeout=args.timeout)
+    elif args.source:
+        if not Path(args.source).is_file():
+            print(f"error: {args.source} not found", file=sys.stderr)
+            return 2
+        res = lean_check.check_file(args.source, use_mathlib=args.mathlib,
+                                    timeout=args.timeout)
+    else:
+        print("error: provide a file or --skeleton", file=sys.stderr)
+        return 2
+
+    print()
+    print(res.summary())
+    return 0 if res.accepted else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

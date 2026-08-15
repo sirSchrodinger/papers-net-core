@@ -1,0 +1,121 @@
+#!<home>/papers-net/.venv/bin/python
+"""Bootstrap a new paper-cluster from a problem statement.
+
+Usage:
+  bin/new-paper <key> --topic "..." --problem "..." --goal "..." [opts]
+
+  # Interactive (prompts you for each field):
+  bin/new-paper <key> -i
+
+  # Read problem from a file (markdown / text / pdf-as-text):
+  bin/new-paper <key> --topic "..." --problem-file ./problem.md --goal "..."
+
+After this runs, the daemon's normal cadence picks up the new cluster and
+starts working. Confirm with: tail -f logs/loop-<today>.log
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+env_path = ROOT / ".env"
+if env_path.exists():
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+from lib import new_paper as _np   # noqa: E402
+
+
+def _read_text_arg(direct: str | None, fpath: str | None) -> str:
+    if direct:
+        return direct.strip()
+    if fpath:
+        return Path(fpath).read_text(errors="ignore").strip()
+    return ""
+
+
+def _interactive() -> dict:
+    print("=== new-paper interactive seed ===")
+    out = {}
+    out["topic"] = input("Topic / title (one line): ").strip()
+    print("Problem statement (multi-line; end with EOF / Ctrl-D):")
+    out["problem"] = sys.stdin.read().strip()
+    out["goal"] = input("Goal / final deliverable (one line): ").strip()
+    out["field"] = input("Field (e.g. 'fluid mechanics, Navier-Stokes'): ").strip()
+    out["source"] = input("Source / origin (e.g. 'hoca: <name>'): ").strip() or "user-seeded"
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("key", help="paper key (alnum + - or _; e.g. turbulence-decay)")
+    ap.add_argument("-i", "--interactive", action="store_true",
+                    help="prompt for fields interactively")
+    ap.add_argument("--topic", default="", help="paper title (one line)")
+    ap.add_argument("--problem", default="", help="problem statement")
+    ap.add_argument("--problem-file", default=None,
+                    help="read problem statement from file")
+    ap.add_argument("--goal", default="",
+                    help="goal / final deliverable")
+    ap.add_argument("--field", default="",
+                    help="field (e.g. 'mathematical physics')")
+    ap.add_argument("--source", default="user-seeded",
+                    help="source / origin (e.g. 'hoca <name>')")
+    ap.add_argument("--director-model", default="claude_sub:fresh_opus")
+    ap.add_argument("--critic-model", default="claude_sub:fresh_opus")
+    args = ap.parse_args()
+
+    if args.interactive:
+        fields = _interactive()
+    else:
+        fields = {
+            "topic":   args.topic,
+            "problem": _read_text_arg(args.problem, args.problem_file),
+            "goal":    args.goal,
+            "field":   args.field,
+            "source":  args.source,
+        }
+
+    missing = [k for k in ("topic", "problem", "goal") if not fields[k]]
+    if missing:
+        print(f"ERROR: missing required fields: {missing}", file=sys.stderr)
+        print("       (use --interactive or supply --topic / --problem / --goal)",
+              file=sys.stderr)
+        sys.exit(2)
+
+    res = _np.create_new_paper(
+        args.key,
+        topic=fields["topic"],
+        problem=fields["problem"],
+        goal=fields["goal"],
+        field=fields["field"],
+        source=fields["source"],
+        director_model=args.director_model,
+        critic_model=args.critic_model,
+        log=print,
+    )
+    print()
+    print(f"=== new paper '{res['key']}' bootstrapped ===")
+    print(f"  paper dir:   {res['paper_dir']}")
+    print(f"  main.tex:    {res['main_tex']}")
+    print(f"  constitution: {res['constitution']}")
+    print(f"  director::{res['key']}  ({res['director_model']})")
+    print(f"  critic::{res['key']}    ({res['critic_model']})")
+    print(f"  seed packet:  {res['seed_packet_id']}")
+    print()
+    print(f"daemon picks it up automatically within 60 min (director debounce).")
+    print(f"to wake it sooner:")
+    print(f"  systemctl --user reload papers-loop  # or restart")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,199 @@
+#!<home>/papers-net/.venv/bin/python
+"""Cross-paper meta-organization by deep fresh-Opus.
+
+Reads all five papers (BSC, PE, smoothness A/B/C) and the live packet
+state, then asks fresh Opus to produce a deep organization report:
+method graph, dependencies, synthesis opportunities, bottlenecks,
+prioritized next packets, honest critique.
+
+Saved to reports table with scope='organize:cross-paper' so it shows
+up in the dashboard reports popover.
+"""
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db, providers  # noqa: E402
+
+PER_PAPER_LIMIT = 7000   # truncate each paper's source to this many chars
+
+
+def load_env() -> None:
+    p = ROOT / ".env"
+    if not p.exists():
+        return
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def truncate(text: str | None, limit: int) -> str:
+    if not text:
+        return ""
+    return text if len(text) <= limit else text[:limit] + "\n…[truncated]"
+
+
+def find_main_tex(target: Path) -> Path | None:
+    candidates = ["main_v0_4.tex", "main.tex", "Paper_I.tex", "paper.tex"]
+    for c in candidates:
+        f = target / c
+        if f.exists():
+            return f
+    # fallback: any .tex
+    for f in target.glob("*.tex"):
+        return f
+    return None
+
+
+def main():
+    load_env()
+    db.init()
+
+    papers_dir = ROOT / "papers"
+    blocks: list[str] = []
+    for link in sorted(papers_dir.iterdir()):
+        if not (link.is_symlink() or link.is_dir()):
+            continue
+        target = link.resolve()
+        main_tex = find_main_tex(target)
+        if main_tex is None:
+            blocks.append(f"## paper `{link.name}` ({target.name})\n\n[no .tex found]\n")
+            continue
+        text = main_tex.read_text()
+        blocks.append(
+            f"## paper `{link.name}` — {target.name}/{main_tex.name}\n\n"
+            f"```latex\n{truncate(text, PER_PAPER_LIMIT)}\n```\n"
+        )
+
+    with db.conn() as c:
+        rows = c.execute(
+            "SELECT paper, COALESCE(NULLIF(phase, ''), '_') AS phase, "
+            "status, COUNT(*) AS cnt FROM packets GROUP BY paper, phase, status"
+        ).fetchall()
+
+    pkt_summary = ["## current packet state (orchestration layer)\n"]
+    by: dict = {}
+    for r in rows:
+        by.setdefault(r["paper"], {}).setdefault(r["phase"], {})[r["status"]] = r["cnt"]
+    for paper, phases in by.items():
+        pkt_summary.append(f"\n### `{paper}`")
+        for phase, statuses in phases.items():
+            parts = [f"{n} {s}" for s, n in statuses.items()]
+            pkt_summary.append(f"- {phase}: " + " · ".join(parts))
+
+    user_prompt = (
+        "# project: five papers in flight (NOT FINAL DRAFTS)\n\n"
+        + "\n".join(blocks)
+        + "\n---\n\n"
+        + "\n".join(pkt_summary)
+        + "\n\n---\n\n"
+        + "# task — per-paper deep review + cross-paper synthesis\n\n"
+        "Five papers' source above:\n"
+        "- `bsc`: Boundary-Substrate Cosmology (cosmology, Z₂ orbifold, w-field DM)\n"
+        "- `pe`: Pinney–Ermakov / Orbit-averaged equipartition in isotonic oscillator\n"
+        "- `a`: Smooth classification of orbit-averaged virial-equipartition\n"
+        "- `b`: Universal Bohlin-natural quantum disparity\n"
+        "- `c`: Bohlin cascade — double-well isotonic-Möbius\n\n"
+        "**These papers are work in progress, NOT shipped.** Treat them as "
+        "live drafts. You are explicitly authorised — and asked — to:\n"
+        "  - propose merging two papers when the content overlaps "
+        "substantially\n"
+        "  - propose splitting one paper when it carries two distinct "
+        "results\n"
+        "  - open new topics that don't currently fit any paper but should\n"
+        "  - attack open questions aggressively (no 'further work' "
+        "deferrals — name what could be solved this week)\n"
+        "  - call out structural weaknesses bluntly\n\n"
+        "## OUTPUT STRUCTURE (mandatory)\n\n"
+        "Produce **one section per paper**, in this exact order: `bsc`, "
+        "`pe`, `a`, `b`, `c`. For each paper, the section MUST follow this "
+        "template verbatim — no re-ordering, no missing sub-headings, no "
+        "merging sub-headings.\n\n"
+        "```\n"
+        "## paper `<id>` — <short title>\n\n"
+        "### state\n"
+        "<2–4 sentences: what this paper currently is, what its claim is, "
+        "how mature the draft is.>\n\n"
+        "### methods used\n"
+        "<list each technique it leans on (PE invariant, Bohlin, isotonic, "
+        "Z₂ orbifold, c_w prefactor, Möbius family, TT̄, etc.) and which "
+        "section/eq number uses it. Flag any back-citation that should "
+        "exist but doesn't.>\n\n"
+        "### open questions\n"
+        "<3–6 numbered unsolved questions specific to THIS paper. Each: "
+        "hypothesis, three concrete attack methods (computation/proof/"
+        "literature), expected falsifiability outcome.>\n\n"
+        "### bottlenecks\n"
+        "<live packet ids that are stuck or conflicting and what they need.>\n\n"
+        "### summary\n"
+        "<one tight paragraph: what's strong, what's weakest, the single "
+        "most important thing to fix next.>\n\n"
+        "### recommendations\n"
+        "<numbered, concrete actions for THIS paper this week. Each item: "
+        "what to do, who runs it (primary + verifier provider names), "
+        "expected outcome. Be ruthless — Alperen lens: no "
+        "re-parametrisation, no fitting, no page padding.>\n"
+        "```\n\n"
+        "## AFTER all five paper sections, append a final cross-paper block:\n\n"
+        "```\n"
+        "## cross-paper synthesis\n\n"
+        "### method graph\n"
+        "<Which technique appears in which paper. Where back-citations are "
+        "missing. Single shared notation table if symbols clash.>\n\n"
+        "### dependency / reading order DAG\n"
+        "<Foundation paper, leaves, the order a referee should read them.>\n\n"
+        "### merger / split / new-topic moves\n"
+        "<Papers that should combine; papers that should split; topics that "
+        "no current paper covers but the cross-cut implies.>\n\n"
+        "### top 8 next packets (cross-cutting allowed)\n"
+        "<numbered list. Each: proposed packet id, paper(s), primary, "
+        "verifier(s), one-paragraph brief.>\n\n"
+        "### ruthless verdict\n"
+        "<3–5 sentences. Where is the framework weakest? Be brutal.>\n"
+        "```\n\n"
+        "## hard rules\n"
+        "- No 'this is interesting'. No 'further work'. No hedging.\n"
+        "- Cite specific eq numbers, section labels, packet ids verbatim.\n"
+        "- Math in proper LaTeX (`$...$` and `$$...$$`) — the dashboard's "
+        "KaTeX renderer typesets it.\n"
+        "- Use full reasoning depth. The user is on a max Claude plan and "
+        "explicitly asked you to think much deeper than a polite review."
+    )
+
+    system = (
+        "You are the senior research advisor for a five-paper project. "
+        "The user is the author. You see the latex source for each paper "
+        "(truncated to first ~7000 chars) and the live packet state of "
+        "the BSC orchestration system.\n\n"
+        "Your job: deep, brutal, organized PER-PAPER analysis followed by "
+        "a cross-paper synthesis block. The user explicitly asked for one "
+        "section per paper, with the paper's own summary and "
+        "recommendations placed at the BOTTOM of that section (not "
+        "scattered into a global recommendations dump at the end).\n\n"
+        "Follow the exact output template the user provides. Cite specific "
+        "section labels, equation numbers, and packet ids verbatim. No "
+        "vague generalities. No 'this is interesting.' No 'further work'. "
+        "Tell them exactly what to do next."
+    )
+
+    print(f"organize: papers={len(blocks)} packets-grouped={len(rows)}")
+    print("organize: calling claude_sub:fresh_opus (deep)...")
+    result = providers.call("claude_sub:fresh_opus", system, user_prompt)
+    text = result["text"]
+
+    with db.conn() as c:
+        cur = c.execute(
+            "INSERT INTO reports (generated_at, scope, content) VALUES (?, ?, ?)",
+            (db.now(), "organize:cross-paper", text),
+        )
+        rid = cur.lastrowid
+    print(f"organize: report #{rid} saved ({result['duration_sec']}s)")
+
+
+if __name__ == "__main__":
+    main()

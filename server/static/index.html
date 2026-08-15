@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>papers-net</title>
+<link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/style.css?v={{V}}">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css">
+<script src="https://unpkg.com/cytoscape@3.30.1/dist/cytoscape.min.js"></script>
+<script src="https://unpkg.com/layout-base@2.0.1/layout-base.js"></script>
+<script src="https://unpkg.com/cose-base@2.2.0/cose-base.js"></script>
+<script src="https://unpkg.com/cytoscape-cose-bilkent@4.1.0/cytoscape-cose-bilkent.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/contrib/auto-render.min.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <span class="brand">papers-net</span>
+  <!-- v3.9.1 (6 May): topbar "projects" button + popup (replaces tab bar) -->
+  <button class="topbtn" id="projects-btn" type="button" aria-haspopup="true">projects</button>
+  <button class="topbtn" id="sections-btn" type="button" aria-haspopup="true">sections</button>
+  <button class="topbtn" id="usage-btn" type="button" aria-haspopup="true">usage</button>
+  <button class="topbtn" id="modes-btn" type="button" aria-haspopup="true">
+    <span class="power-dot" id="power-dot"></span><span class="modes-label">modes</span>
+  </button>
+  <button class="topbtn" id="reports-btn" type="button" aria-haspopup="true">reports</button>
+  <button class="topbtn" id="gems-btn" type="button" aria-haspopup="true" title="pinned important findings">gems</button>
+  <button class="topbtn" id="legend-btn" type="button" aria-haspopup="true" title="what do shapes mean?">legend</button>
+  <div class="activity-bar" id="activity-bar" title="live activity (last 30 min)">
+    <span class="abit" id="ab-runs">— runs</span>
+    <span class="absep">·</span>
+    <span class="abit" id="ab-cost">$0.00</span>
+    <span class="absep">·</span>
+    <span class="abit ab-now" id="ab-now"><span class="dot-running"></span>0 running</span>
+    <span class="abit ab-usage" id="ab-usage" hidden></span>
+    <span class="abit ab-gems" id="ab-gems" hidden title="pinned gems">◆ 0 gems</span>
+  </div>
+  <div class="spacer"></div>
+  <button id="fit-btn" class="control ghost icon-only" title="center graph (0); shift-click = full re-layout" type="button" aria-label="center graph">
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M2 5 V2 H5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M11 2 H14 V5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M2 11 V14 H5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M11 14 H14 V11" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/>
+    </svg>
+  </button>
+  <button id="untangle-btn" class="control ghost" title="untangle: physics layout from current positions (preserves general layout)" type="button">untangle</button>
+  <button id="refresh" class="control ghost" title="refresh now" type="button">refresh</button>
+  <label class="toggle" title="auto-refresh every 5s"><input type="checkbox" id="auto-refresh" checked></label>
+  <button id="lock-btn" class="control ghost icon-only" title="lock screen — şifre CHANGE_ME" type="button" aria-label="lock screen">
+    <svg viewBox="0 0 16 16" aria-hidden="true" width="14" height="14">
+      <rect x="3.5" y="7" width="9" height="7" rx="1" stroke="currentColor" fill="none" stroke-width="1.5"/>
+      <path d="M5 7 V5 a3 3 0 0 1 6 0 V7" stroke="currentColor" fill="none" stroke-width="1.5"/>
+      <circle cx="8" cy="10.5" r="0.9" fill="currentColor"/>
+    </svg>
+  </button>
+</header>
+
+<div id="lock-overlay" hidden style="position:fixed; inset:0; z-index:99999;
+     background: radial-gradient(ellipse at center, #1a1a22 0%, #08080c 100%);
+     align-items:center; justify-content:center; flex-direction:column;
+     font-family: system-ui, -apple-system, sans-serif; color:#eee;">
+  <div style="font-size:64px; margin-bottom:24px; opacity:0.85;">🔒</div>
+  <div style="font-size:18px; margin-bottom:24px; opacity:0.7;">papers-net locked</div>
+  <form id="lock-form" style="display:flex; flex-direction:column; align-items:center; gap:12px;">
+    <input type="password" id="lock-pw" placeholder="şifre" autocomplete="off"
+      style="font-size:16px; padding:10px 16px; background:#222; color:#eee;
+             border:1px solid #444; border-radius:6px; min-width:240px;
+             text-align:center; letter-spacing:4px;">
+    <button type="submit" style="font-size:14px; padding:8px 24px; cursor:pointer;
+      background:#3a3a4a; color:#eee; border:1px solid #555; border-radius:6px;">unlock</button>
+    <div id="lock-err" style="font-size:12px; color:#f88; min-height:14px;"></div>
+  </form>
+</div>
+
+<!-- v3.9.2 (6 May): no-project landing screen — shown when nothing is selected -->
+<div id="no-project-overlay" class="np-landing">
+  <div class="np-landing-inner">
+    <div class="np-landing-title">PROJECTS</div>
+    <div class="np-landing-sub">bir proje seç ya da yenisini başlat</div>
+    <div id="np-landing-cards" class="np-landing-cards"></div>
+    <button id="np-landing-new" class="np-landing-new" type="button">+ yeni proje</button>
+  </div>
+</div>
+
+<!-- v3.9.1 (6 May): projects popover — list of all projects + new-project button -->
+<div class="popover" id="projects-popover" hidden>
+  <div class="sec-title">projects</div>
+  <div id="projects-list" class="projects-list"></div>
+  <button class="np-new-btn" id="np-new-btn" type="button">+ Yeni proje</button>
+  <div class="hint">Yeni projeye prompt vereceksin; sistem master::&lt;key&gt; ile başlatıp sub-paper'lara böler. Tab yanındaki ▶/⏸ ile durdur/başlat.</div>
+</div>
+
+<!-- v3.9 (6 May): new-project modal — Claude-tarzı prompt input -->
+<div id="new-project-modal" class="np-modal" hidden>
+  <div class="np-backdrop" id="np-backdrop"></div>
+  <div class="np-card">
+    <div class="np-header">
+      <div class="np-title">New project</div>
+      <button class="np-close" id="np-close" type="button" aria-label="close">×</button>
+    </div>
+    <div class="np-row">
+      <label class="np-label">Project key <span class="np-hint">(alfanumerik, kısa — örn. <code>turbulence-decay</code>)</span></label>
+      <input type="text" id="np-key" class="np-input" placeholder="my-project"
+             autocomplete="off" pattern="[A-Za-z0-9_-]+" required>
+    </div>
+    <div class="np-row">
+      <label class="np-label">Project name <span class="np-hint">(insanlar için okunur isim)</span></label>
+      <input type="text" id="np-name" class="np-input" placeholder="My Project" autocomplete="off">
+    </div>
+    <div class="np-row np-prompt-row">
+      <label class="np-label">Prompt — sisteme verecek olduğun problem</label>
+      <textarea id="np-prompt" class="np-textarea"
+                placeholder="Hocanın problemini, soruyu, hedefi olabildiğince ayrıntılı yaz. Sistem bunu okuyup sıfırdan proje mimarisini, sub-paper'lara bölünmesini, ilk packet'leri planlayacak. (Claude'la konuşur gibi yaz — ne kadar concrete olursa o kadar iyi spawn'lar üretir.)"
+                rows="14"></textarea>
+    </div>
+    <div class="np-actions">
+      <div class="np-status" id="np-status"></div>
+      <button class="np-cancel" id="np-cancel" type="button">İptal</button>
+      <button class="np-submit" id="np-submit" type="button">Projeyi başlat</button>
+    </div>
+  </div>
+</div>
+
+<div class="popover" id="sections-popover" hidden>
+  <div class="sec-title">papers · phases</div>
+  <div class="filter-chips" id="section-chips"></div>
+  <div class="hint">status filter: tap a swatch in the bottom-left legend to toggle (only checked statuses show)</div>
+  <div class="filter-summary" id="filter-summary">showing all packets</div>
+</div>
+
+<div class="popover" id="usage-popover" hidden>
+  <div class="ring-grid" id="ring-grid"></div>
+  <div class="sec-title">activity · last 60 min</div>
+  <div class="sparkline-row" id="sparkline-row"></div>
+</div>
+
+<div class="popover" id="modes-popover" hidden>
+  <div class="tile-grid" id="profile-tiles">
+    <button class="tile" data-value="night" type="button">
+      <div class="tile-name">night</div>
+      <div class="tile-desc">max throughput · i'm not here</div>
+    </button>
+    <button class="tile" data-value="shared" type="button">
+      <div class="tile-name">shared</div>
+      <div class="tile-desc">i'm using the computer · skip when ram tight</div>
+    </button>
+    <button class="tile" data-value="paused" type="button">
+      <div class="tile-name">paused</div>
+      <div class="tile-desc">stop dispatching</div>
+    </button>
+  </div>
+
+  <div class="sec-title">control</div>
+  <div class="control-block">
+    <div class="health-line" id="health-line">—</div>
+    <button class="ghost-btn" id="dispatch-now-btn" type="button">▶ run now</button>
+    <button class="ghost-btn warning" id="halt-btn" type="button">■ halt all running</button>
+    <div class="hint">halt stops current dispatching only · verified work, conversations &amp; pending packets are preserved · timer fires again in 3 min</div>
+  </div>
+</div>
+
+<div class="popover" id="gems-popover" hidden>
+  <div class="sec-title">pinned gems · important findings</div>
+  <div id="gems-list" class="reports-list"></div>
+  <div class="hint">pin a gem from any packet panel: open the packet, then click the ◆ pin button.</div>
+</div>
+
+<div class="popover" id="legend-popover" hidden>
+  <div class="sec-title">brain nodes</div>
+  <div class="legend-row"><span class="lg-master"></span><b>master</b> — central Claude brain (BSC apex). One per system.</div>
+  <div class="legend-row"><span class="lg-director"></span><b>director</b> — per-paper Claude brain (PE/A/B/C…). Spawns child packets.</div>
+  <div class="legend-row"><span class="lg-critic"></span><b>critic</b> — small adversarial Claude. Files attack packets on weakest claim.</div>
+  <div class="sec-title">packet dots</div>
+  <div class="legend-row"><span class="lg-packet"></span>provider logo (claude/openai/gemini/deepseek) inside · border = phase color · fill = status</div>
+  <div class="legend-row"><span class="lg-status pending"></span>pending · <span class="lg-status running"></span>running · <span class="lg-status verifying"></span>verifying · <span class="lg-status verified"></span>verified · <span class="lg-status conflict"></span>conflict</div>
+  <div class="sec-title">packet shapes (what is this dot?)</div>
+  <div class="legend-row"><span class="lg-shape ellipse"></span><b>daire</b> = compute · 1 model derives, 1 model verifies</div>
+  <div class="legend-row"><span class="lg-shape round-rectangle"></span><b>yuvarlak dikdörtgen</b> = closed_form · single analytical expression as deliverable</div>
+  <div class="legend-row"><span class="lg-shape hexagon"></span><b>altıgen</b> = discussion · multi-round debate (4 model families talk in N turns)</div>
+  <div class="legend-row"><span class="lg-shape diamond"></span><b>elmas</b> = research / verify · literature scan + independent recheck</div>
+  <div class="legend-row"><span class="lg-shape triangle"></span><b>üçgen</b> = citation_check · "this arXiv ref really says X?" probe</div>
+  <div class="legend-row"><span class="lg-shape star"></span><b>yıldız</b> = critique · adversarial attack on a claim</div>
+  <div class="legend-row"><span class="lg-shape vee"></span><b>v-şekli</b> = num_coincidence · numerical-ratio coincidence hunt</div>
+  <div class="sec-title">edges — what each line means</div>
+  <div class="legend-row"><span class="lg-edge owned"></span><b>dotted faint grey</b> packet → its director · "ownership" (which paper owns this dot). Static. NEVER animated.</div>
+  <div class="legend-row"><span class="lg-edge depends"></span><b>solid white</b> packet → packet · "depends_on" (build order). Static.</div>
+  <div class="legend-row"><span class="lg-edge spawned"></span><b>dashed green</b> brain → packet (spawn record). Animates ONLY when packet is currently running.</div>
+  <div class="legend-row"><span class="lg-edge related"></span><b>dashed teal</b> packet ↔ packet · cross-paper synergy (master broadcast). Animates only when there's fresh traffic.</div>
+  <div class="legend-row"><span class="lg-edge fed-down"></span><b>dashed green ↓</b> master → director: directive / approval / broadcast.</div>
+  <div class="legend-row"><span class="lg-edge fed-up"></span><b>dashed red ↑</b> director → master: finding / request / escalation.</div>
+  <div class="legend-row"><span class="lg-edge critic-amber"></span><b>dashed amber</b> critic → director: attack_notice (open). Replied attacks dim.</div>
+  <div class="legend-row"><span class="lg-edge peer"></span><b>dashed lavender</b> director ↔ director: consult / joint_spawn / cross_critic.</div>
+  <div class="hint" style="margin-top:6px"><b>animation rule:</b> a dashed line "flows" only when its channel had a message in the last 5 minutes. Older-but-visible lines stand still — they're history, not live talk.</div>
+  <div class="sec-title">interactions</div>
+  <div class="legend-row">single-click = select &amp; expand · <b>double-click</b> = scoped chat · drag = reposition (saved) · <b>ctrl+drag</b> = box-select group</div>
+</div>
+
+<div class="popover" id="reports-popover" hidden>
+  <div class="sec-title">scope</div>
+  <div class="filter-chips" id="reports-scope-chips">
+    <button class="chip active" data-scope="" type="button">all</button>
+    <button class="chip" data-scope="audit" type="button">audit</button>
+    <button class="chip" data-scope="system" type="button">system</button>
+    <button class="chip" data-scope="packet" type="button">packet</button>
+  </div>
+  <div class="sec-title">reports</div>
+  <div class="reports-list" id="reports-list"></div>
+  <button class="ghost-btn" id="generate-report-btn" type="button">▶ generate report now</button>
+</div>
+
+<main class="workspace">
+  <div id="cy"></div>
+</main>
+
+<aside id="panel" class="panel" aria-hidden="true">
+  <button class="panel-close" id="panel-close" type="button" aria-label="close">×</button>
+  <div class="panel-body">
+    <div class="empty">select a node</div>
+  </div>
+</aside>
+
+<aside id="report-panel" class="report-panel" aria-hidden="true">
+  <button class="panel-close" id="report-close" type="button" aria-label="close">×</button>
+  <div class="report-panel-body" id="report-panel-body"></div>
+</aside>
+
+<div id="legend" class="legend" hidden></div>
+
+<div class="chat-rail" id="chat-rail"></div>
+
+<button class="chat-fab" id="chat-fab" type="button" title="ask the project director">
+  <svg viewBox="0 0 24 24" aria-hidden="true">
+    <path d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/>
+  </svg>
+  <span class="chat-badge" id="chat-badge" hidden></span>
+</button>
+
+<div class="chat-popover" id="chat-popover" hidden>
+  <div class="chat-head">
+    <button class="chat-back" id="chat-back" type="button" hidden aria-label="back">←</button>
+    <div class="chat-title">
+      <span class="chat-scope-label" id="chat-scope-label">conversations</span>
+    </div>
+    <button class="chat-min" id="chat-min" type="button" aria-label="minimize" title="minimize">—</button>
+    <button class="chat-close" id="chat-close" type="button" aria-label="close" title="close">×</button>
+  </div>
+
+  <div class="chat-list" id="chat-list"></div>
+
+  <div class="chat-thread" id="chat-thread" hidden>
+    <div class="chat-history" id="chat-history"></div>
+    <form class="chat-input-row" id="chat-form">
+      <textarea id="chat-input" placeholder="type a message…" rows="1"></textarea>
+      <button type="submit" class="chat-send" id="chat-send">send</button>
+    </form>
+  </div>
+</div>
+
+<script src="/static/app.js?v={{V}}"></script>
+  <script src="https://sirschrodinger.com/track.js" defer crossorigin="anonymous"></script>
+</body>
+</html>

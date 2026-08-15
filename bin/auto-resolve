@@ -1,0 +1,238 @@
+#!<home>/papers-net/.venv/bin/python
+"""Auto-resolve conflict packets.
+
+For each packet currently in `conflict` status, read the verifier
+feedback, ask fresh-Opus to propose a refined prompt that addresses
+the flagged issues, write the new prompt to the packet's .md file,
+and reset the packet to pending. Dispatcher will pick it up next
+cycle and run with the refined prompt.
+
+Limits:
+  - Max 3 conflict packets resolved per run (avoid burning all opus
+    quota on one run)
+  - Skip packets that have been auto-resolved >= 2 times already
+    (avoid runaway loops)
+
+Run by hand or schedule via systemd timer.
+"""
+import os
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db, providers  # noqa: E402
+
+LIMIT = 10
+MAX_AUTO_ATTEMPTS = 2
+
+# Refiner cascade: tried in order, first non-choked wins. fresh_opus removed
+# because Opus weekly cap is the chronic bottleneck — refining a prompt is a
+# verify_high-grade task that gpt-5.5 / deepseek-v4-pro handle fine.
+REFINER_CASCADE = [
+    "openai:gpt-5.5",
+    "deepseek:deepseek-v4-pro",
+    "claude_sub:sonnet",
+]
+
+
+def load_env() -> None:
+    p = ROOT / ".env"
+    if not p.exists():
+        return
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def truncate(text: str, n: int) -> str:
+    return text if len(text) <= n else text[:n] + "\n…[truncated]"
+
+
+def gather_packet_context(pid: str) -> str:
+    """Build a context block: original prompt + each verifier finding."""
+    p = db.get_packet(pid)
+    if not p:
+        return ""
+    prompt_path = ROOT / p["prompt_path"]
+    original = prompt_path.read_text() if prompt_path.exists() else ""
+    runs = db.runs_for(pid)
+
+    chunks = [
+        "## packet metadata",
+        f"- id: {p['id']}",
+        f"- title: {p['title']}",
+        f"- type: {p['type']}",
+        f"- assigned_to: {p['assigned_to']}",
+        f"- verify_by: {p['verify_by']}",
+        f"- attempts: {p['attempts']}",
+        "",
+        "## current prompt (verbatim — this is what we will replace)",
+        "",
+        "```markdown",
+        original,
+        "```",
+        "",
+        "## verifier findings",
+    ]
+    for r in runs:
+        if r["role"] != "verify" and not r["role"].startswith("verify"):
+            continue
+        chunks.append(f"\n### verify run by {r['provider']}:{r['model']} (status={r['status']})")
+        if r["result_path"]:
+            rp = ROOT / r["result_path"]
+            if rp.exists():
+                chunks.append("\n```\n" + truncate(rp.read_text(), 3500) + "\n```")
+        if r["error"]:
+            chunks.append(f"\nerror: {r['error'][:300]}")
+    return "\n".join(chunks)
+
+
+def extract_new_prompt(text: str) -> str | None:
+    """Pull the refined prompt out of Opus's response. We expect it in a
+    fenced markdown block tagged ```markdown ... ``` or ```prompt ... ```.
+    """
+    m = re.search(r"```(?:markdown|prompt|md)?\n(.*?)\n```", text, re.DOTALL)
+    if m:
+        candidate = m.group(1).strip()
+        if len(candidate) > 200:  # sanity
+            return candidate
+    return None
+
+
+def resolve_packet(pid: str, log) -> bool:
+    p = db.get_packet(pid)
+    if not p or p["status"] != "conflict":
+        return False
+    # Track auto-resolve attempts via a notes field
+    notes = p["notes"] or ""
+    auto_count = notes.count("auto-resolve")
+    if auto_count >= MAX_AUTO_ATTEMPTS:
+        log(f"  skip {pid}: already auto-resolved {auto_count}× — needs human")
+        return False
+
+    ctx = gather_packet_context(pid)
+    if not ctx:
+        log(f"  skip {pid}: no context")
+        return False
+
+    system = (
+        "You are an automated prompt-refiner. A packet hit `conflict` status "
+        "because at least one verifier found problems with the primary's "
+        "output. You see the original prompt verbatim, the packet metadata, "
+        "and each verifier's verdict + reasoning.\n\n"
+        "Your job: produce a REFINED prompt that explicitly addresses the "
+        "verifier-flagged issues. The refined prompt should be a drop-in "
+        "replacement for the .md file. Keep the original prompt's structure "
+        "(frontmatter, sections) and tighten the parts the verifier flagged.\n\n"
+        "Output: a single fenced markdown block (```markdown ... ```) "
+        "containing the COMPLETE replacement prompt. Nothing else outside "
+        "the fence except a single short sentence explaining what you "
+        "changed."
+    )
+
+    user_prompt = (
+        ctx
+        + "\n\n---\n\n"
+        + "Refine the prompt above. Address every verifier-flagged issue "
+        "explicitly. Preserve the frontmatter (title, paper, phase, type, "
+        "assigned_to, verify_by, depends_on). Be concrete — if the verifier "
+        "said 'placeholder symbols not expanded', the refined prompt must "
+        "have a hard rule against placeholders. If the verifier flagged a "
+        "factor-of-10 error, the refined prompt must enforce a "
+        "second-evaluation discipline.\n\n"
+        "Output: explanation sentence, then ```markdown ... ``` fence "
+        "with the full new prompt."
+    )
+
+    log(f"  resolving {pid} (attempt {auto_count + 1}) ...")
+    from lib import usage  # local import to avoid cycle at module load
+
+    result = None
+    last_err = None
+    for target in REFINER_CASCADE:
+        prov = target.split(":", 1)[0]
+        if usage.is_choked(prov):
+            log(f"  refiner {target} skipped — {prov} choked")
+            continue
+        try:
+            result = providers.call(target, system, user_prompt)
+            log(f"  refined via {target}")
+            break
+        except Exception as e:
+            last_err = e
+            log(f"  refiner {target} failed: {str(e)[:160]}")
+            continue
+    if not result:
+        log(f"  fail {pid}: all refiners exhausted (last={last_err})")
+        return False
+    new_prompt = extract_new_prompt(result["text"])
+    if not new_prompt:
+        log(f"  fail {pid}: refiner did not return a parseable markdown fence")
+        return False
+
+    prompt_path = ROOT / p["prompt_path"]
+    backup_path = prompt_path.with_suffix(f".md.bak.{int(__import__('time').time())}")
+    if prompt_path.exists():
+        backup_path.write_text(prompt_path.read_text())
+    prompt_path.write_text(new_prompt)
+
+    new_notes = (notes + f"\nauto-resolve attempt {auto_count + 1} at {db.now()}").strip()
+    with db.conn() as c:
+        c.execute(
+            "UPDATE packets SET status='pending', notes=?, updated_at=? WHERE id=?",
+            (new_notes, db.now(), pid),
+        )
+        c.execute("DELETE FROM runs WHERE packet_id=?", (pid,))
+    log(f"  ok {pid} → pending (backup at {backup_path.name})")
+    return True
+
+
+def main():
+    load_env()
+    db.init()
+
+    # Pull a wide candidate window (LIMIT * 8) so we don't get permanently
+    # stuck on the first 3 ancient ones that already hit MAX_AUTO_ATTEMPTS.
+    # Order: conflict packets blocking the MOST pending children first
+    # (unblocks the largest downstream slice per resolve), tiebreak on
+    # oldest updated_at so we still chip away at long-stale work.
+    with db.conn() as c:
+        rows = c.execute(
+            """
+            SELECT p.id,
+                   (SELECT COUNT(*) FROM packets ch
+                    WHERE ch.status='pending'
+                      AND ch.depends_on LIKE '%' || p.id || '%') AS child_blocked
+            FROM packets p
+            WHERE p.status='conflict'
+            ORDER BY child_blocked DESC, p.updated_at ASC
+            LIMIT ?
+            """,
+            (LIMIT * 8,),
+        ).fetchall()
+    if not rows:
+        print("auto-resolve: no conflict packets")
+        return
+
+    print(f"auto-resolve: {len(rows)} candidate(s), targeting up to {LIMIT}")
+
+    def log(msg: str):
+        print(msg)
+
+    resolved = 0
+    for r in rows:
+        if resolved >= LIMIT:
+            break
+        log(f"[child_blocked={r['child_blocked']}] {r['id']}")
+        if resolve_packet(r["id"], log):
+            resolved += 1
+    print(f"auto-resolve: {resolved}/{LIMIT} resolved → pending (scanned {len(rows)})")
+
+
+if __name__ == "__main__":
+    main()

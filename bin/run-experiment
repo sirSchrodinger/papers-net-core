@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# run-experiment: execute a self-contained Python experiment in papers-net's sandbox
+# (bubblewrap: no network, confined FS, CPU/mem/file caps) and print results.json + artifacts.
+# Usage:  bin/run-experiment <script.py | ->  [--timeout S] [--workdir DIR] [--keep]
+cd "$(dirname "$0")/.." || exit 1
+exec ./.venv/bin/python lib/experiment.py "$@"

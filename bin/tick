@@ -1,0 +1,275 @@
+#!<home>/papers-net/.venv/bin/python
+"""Federal orchestrator tick.
+
+Single entry point called by systemd timer (every 5 min by default). Each
+invocation:
+  - always drains the worker queue (primary + verify rounds)
+  - if ≥30 min since master last_tick → run master tick
+  - if ≥10 min since director last_tick → run that director's tick
+  - if ≥20 min since critic last_tick → run that critic's tick
+
+Brains run in series within a tick to avoid CLI auth concurrency issues with
+`claude -p`. Total wall time per tick is bounded by individual call timeouts
+(currently 3600s in providers.call, but typical opus tick ~60-180s).
+
+Force flags:
+  --force-master   bypass time-since-last-tick gate for master
+  --force-director PAPER  ditto for one director
+  --force-critic   PAPER  ditto for one critic
+  --no-workers     skip worker drain (brains-only run)
+  --no-brains      skip all brains (worker-only run, like old dispatch)
+  --limit N        worker drain limit (default 6)
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import os
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db, worker, master, director, critic, brains, mailbox, dispatcher, events as ev, policy, strategist, referee  # noqa: E402
+
+MASTER_INTERVAL_MIN = 30
+STRATEGIST_INTERVAL_MIN = 60     # v2: strategist runs hourly OR on hot strategy_needed
+DIRECTOR_INTERVAL_MIN = 10
+CRITIC_INTERVAL_MIN = 20
+REFEREE_INTERVAL_MIN = 10080     # weekly (7 days × 24 × 60)
+PARALLEL_BRAINS = 6           # how many director/critic ticks fire concurrently
+PARALLEL_WORKERS = 8          # primary+verify calls in parallel (drain > spawn)
+
+
+def parse_iso(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def minutes_since(ts: str | None) -> float:
+    t = parse_iso(ts)
+    if not t:
+        return 1e9
+    return (dt.datetime.now(dt.timezone.utc) - t).total_seconds() / 60.0
+
+
+def drain_parallel(limit: int, log) -> dict:
+    """Run primary + verify rounds in parallel using a small thread pool."""
+    profile = worker.read_power_profile()
+    if profile == "paused":
+        log("worker: power profile paused — skip")
+        return {"primary": 0, "verify": 0, "skipped": "paused"}
+    if profile == "shared":
+        avail = worker.available_memory_mb()
+        if avail < worker.SHARED_MEM_THRESHOLD_MB:
+            log(f"worker: shared mode {avail}MB free — skip")
+            return {"primary": 0, "verify": 0, "skipped": "low-mem"}
+
+    # Pool-aware priority queue (Day 3 v2 scheduler). critical → normal →
+    # scavenger; within pool, highest score first; ties → oldest first.
+    POOL_ORDER = ["critical", "normal", "scavenger"]
+    caps = {p: 1 for p in POOL_ORDER}
+    try:
+        with db.conn() as c:
+            for r in c.execute("SELECT pool, capacity FROM pool_slots").fetchall():
+                caps[r["pool"]] = max(1, int(r["capacity"]))
+    except Exception:
+        pass
+
+    primary_ready = []
+    verify_ready = []
+    slots_p = slots_v = limit
+    for pool in POOL_ORDER:
+        if slots_p > 0:
+            n = min(caps[pool], slots_p)
+            new = db.claim_next(pool=pool, limit=n)
+            primary_ready.extend(new); slots_p -= len(new)
+        if slots_v > 0:
+            n = min(caps[pool], slots_v)
+            new = db.packets_needing_verify_priority(limit=n, pool=pool)
+            verify_ready.extend(new); slots_v -= len(new)
+
+    n_primary = n_verify = 0
+    with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as ex:
+        futs = {ex.submit(worker.run_primary, p, log): ("primary", p["id"])
+                for p in primary_ready}
+        futs.update({ex.submit(worker.run_verifies, p, log): ("verify", p["id"])
+                     for p in verify_ready})
+        for f in as_completed(futs):
+            kind, pid = futs[f]
+            try:
+                ok = f.result()
+                if ok and kind == "primary":
+                    n_primary += 1
+                elif ok and kind == "verify":
+                    n_verify += 1
+            except Exception as e:
+                log(f"  {kind} {pid} crashed: {e}")
+    return {"primary": n_primary, "verify": n_verify}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--force-master", action="store_true")
+    ap.add_argument("--force-director", default=None,
+                    help="paper id (or 'all') to force-tick")
+    ap.add_argument("--force-critic", default=None,
+                    help="paper id (or 'all') to force-tick critic")
+    ap.add_argument("--no-workers", action="store_true")
+    ap.add_argument("--no-brains", action="store_true")
+    ap.add_argument("--limit", type=int, default=6)
+    ap.add_argument("--dispatcher", action="store_true",
+                    help="Run the v2 dispatcher (Day 2). Additive — runs after "
+                         "the legacy tick. Safe to enable for A/B observation.")
+    ap.add_argument("--strategist", action="store_true",
+                    help="Run the v2 strategist (Day 4) instead of the old "
+                         "monolithic master. Outputs POLICY (weights+focus+modes).")
+    ap.add_argument("--force-strategist", action="store_true",
+                    help="Bypass interval gate for strategist.")
+    ap.add_argument("--force-referee", default=None,
+                    help="paper id (e.g. bsc-postulates) or 'all' to force referee tick")
+    args = ap.parse_args()
+
+    worker.load_env()
+    db.init()
+
+    log_path = ROOT / "logs" / f"tick-{dt.datetime.now().strftime('%Y-%m-%d')}.log"
+    log_path.parent.mkdir(exist_ok=True)
+    log_f = open(log_path, "a")
+
+    def log(msg: str):
+        line = f"{db.now()} {msg}"
+        print(line)
+        log_f.write(line + "\n")
+        log_f.flush()
+
+    log(f"=== tick start (dream={brains.is_dream_mode()}) ===")
+
+    # archive expired mailbox messages (cheap; <1ms)
+    try:
+        n_arch = mailbox.archive_old()
+        if n_arch:
+            log(f"mailbox: archived {n_arch} expired message(s)")
+    except Exception as e:
+        log(f"mailbox archive failed: {e}")
+
+    # log_lock so parallel brains don't interleave bytes mid-line
+    log_lock = threading.Lock()
+    base_log = log
+    def safe_log(msg: str):
+        with log_lock:
+            base_log(msg)
+
+    # 1. workers — drain primary+verify in parallel (claude_sub CLI is process-
+    # isolated; OAuth + subscription handle concurrency fine).
+    if not args.no_workers:
+        try:
+            r = drain_parallel(args.limit, safe_log)
+            safe_log(f"worker drain (parallel): {r}")
+        except Exception as e:
+            safe_log(f"worker drain failed: {e}")
+
+    if args.no_brains:
+        log("=== tick end (brains skipped) ===")
+        log_f.close()
+        return
+
+    # 2. strategist (v2) OR master (legacy) tick. Strategist preferred when
+    # --strategist flag is set; falls back to old master otherwise.
+    m = db.get_master()
+    if m:
+        since = minutes_since(m["last_tick_at"])
+        hot_strategy = ev.has_hot("strategy_needed")
+        if args.strategist:
+            due = since >= STRATEGIST_INTERVAL_MIN
+            if args.force_strategist or hot_strategy or (due and not policy.locked_by_persist()):
+                try:
+                    strategist.run(safe_log)
+                except Exception as e:
+                    safe_log(f"strategist tick failed: {e}")
+            else:
+                safe_log(f"strategist skipped ({since:.1f}min since last, "
+                         f"gate {STRATEGIST_INTERVAL_MIN}min, hot={hot_strategy}, "
+                         f"locked={policy.locked_by_persist()})")
+        else:
+            # 2026-06-24: a paused master must NOT tick (it spawns cross-paper directors).
+            # The master singleton has no status column, so pause is signalled by a sentinel
+            # file. `touch ~/papers-net/.master_paused` to pause; rm it to resume. Used for the
+            # sclerotic-only overnight run so the legacy cluster does not re-wake every 30min.
+            master_paused = os.path.exists(os.path.expanduser("~/papers-net/.master_paused"))
+            if (args.force_master or since >= MASTER_INTERVAL_MIN) and not master_paused:
+                try:
+                    master.run_tick(log)
+                except Exception as e:
+                    log(f"master tick failed: {e}")
+            else:
+                why = "paused" if master_paused else f"{since:.1f}min since last, gate {MASTER_INTERVAL_MIN}min"
+                log(f"master skipped ({why})")
+
+    # 3. + 4. director + critic ticks fire IN PARALLEL (each is its own
+    # claude -p subprocess; OAuth handles concurrency). Master had to be
+    # serial first because directors read master's freshly-set goals.
+    pending_jobs: list[tuple[str, callable, dict]] = []
+    for d in db.list_directors(active_only=False):
+        if d["status"] != "active":
+            continue
+        if d["role"] == "director":
+            force = args.force_director and (args.force_director in (d["paper"], "all"))
+            if force or minutes_since(d["last_tick_at"]) >= DIRECTOR_INTERVAL_MIN:
+                pending_jobs.append((f"director:{d['paper']}", director.run_tick, d))
+            else:
+                safe_log(f"director:{d['paper']} skipped ({minutes_since(d['last_tick_at']):.1f}min)")
+        elif d["role"] == "critic":
+            paper = d["paper"].replace("-critic", "")
+            force = args.force_critic and (args.force_critic in (paper, "all"))
+            if force or minutes_since(d["last_tick_at"]) >= CRITIC_INTERVAL_MIN:
+                pending_jobs.append((f"critic:{paper}", critic.run_tick, d))
+            else:
+                safe_log(f"critic:{paper} skipped ({minutes_since(d['last_tick_at']):.1f}min)")
+        elif d["role"] == "referee":
+            paper = d["paper"].replace("-referee", "")
+            force = args.force_referee and (args.force_referee in (paper, "all"))
+            if force or minutes_since(d["last_tick_at"]) >= REFEREE_INTERVAL_MIN:
+                pending_jobs.append((f"referee:{paper}",
+                                     lambda row, log, p=paper: referee.run_paper(p, log), d))
+            else:
+                # Don't log every weekly skip — too noisy
+                pass
+
+    if pending_jobs:
+        safe_log(f"firing {len(pending_jobs)} brain ticks in parallel (pool={PARALLEL_BRAINS})")
+        with ThreadPoolExecutor(max_workers=PARALLEL_BRAINS) as ex:
+            futs = {ex.submit(fn, payload, safe_log): tag for tag, fn, payload in pending_jobs}
+            for f in as_completed(futs):
+                tag = futs[f]
+                try:
+                    f.result()
+                except Exception as e:
+                    safe_log(f"{tag} crashed: {e}")
+
+    # v2 dispatcher pass (additive — runs AFTER the legacy time-gated tick).
+    # In A/B mode the legacy tick still drives behaviour; the dispatcher
+    # observes events, computes routing, and may fire extra brain-handlers
+    # that the legacy gate missed. Day 5 will switch the default.
+    if args.dispatcher:
+        try:
+            policy.recompute_all_pending(policy.current(),
+                                         dream=brains.is_dream_mode())
+            stats = dispatcher.run(log=safe_log)
+            safe_log(f"[dispatcher] {stats}")
+        except Exception as e:
+            safe_log(f"[dispatcher] failed: {e}")
+
+    log("=== tick end ===")
+    log_f.close()
+
+
+if __name__ == "__main__":
+    main()

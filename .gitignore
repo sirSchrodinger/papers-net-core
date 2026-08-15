@@ -1,0 +1,16 @@
+.env
+.env.*
+__pycache__/
+*.pyc
+*.db
+*.log
+logs/
+papers/
+findings/
+packets/
+reports/
+_harvest/
+prompts/
+.venv/
+venv/
+.DS_Store

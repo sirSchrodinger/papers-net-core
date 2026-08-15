@@ -1,0 +1,41 @@
+#!/bin/bash
+# Securely set/update an API key in ~/papers-net/.env without exposing it in
+# shell history or terminal scrollback.
+#
+# Usage: ./bin/set-key DEEPSEEK_API_KEY
+#        (then paste the key at the silent prompt)
+
+set -e
+ENV_FILE="$HOME/papers-net/.env"
+KEY_NAME="${1:-}"
+
+if [ -z "$KEY_NAME" ]; then
+  echo "usage: $0 <ENV_VAR_NAME>" >&2
+  echo "  e.g. $0 DEEPSEEK_API_KEY" >&2
+  exit 1
+fi
+
+touch "$ENV_FILE"
+chmod 600 "$ENV_FILE"
+
+read -rsp "paste value for $KEY_NAME (input hidden): " VAL
+echo
+
+if [ -z "$VAL" ]; then
+  echo "empty input, no change" >&2
+  exit 1
+fi
+
+# Replace existing line or append
+if grep -q "^${KEY_NAME}=" "$ENV_FILE"; then
+  # Use a different sed delimiter to avoid clashes with `/` or `&` in keys
+  TMP=$(mktemp) && grep -v "^${KEY_NAME}=" "$ENV_FILE" > "$TMP" || true
+  mv "$TMP" "$ENV_FILE"
+fi
+printf '%s=%s\n' "$KEY_NAME" "$VAL" >> "$ENV_FILE"
+chmod 600 "$ENV_FILE"
+
+# Clear from terminal scrollback (best-effort)
+unset VAL
+
+echo "ok: ${KEY_NAME} updated in ${ENV_FILE}"

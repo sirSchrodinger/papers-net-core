@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Quick CLI for lib.lit_search. Usage: lit-search "your query" [n]"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from lib import lit_search
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print('Usage: lit-search "topic query" [n=10] [--no-cache] [--raw]', file=sys.stderr)
+        return 2
+    query = sys.argv[1]
+    n = 10
+    no_cache = "--no-cache" in sys.argv
+    raw = "--raw" in sys.argv
+    for arg in sys.argv[2:]:
+        if arg.isdigit():
+            n = int(arg)
+    papers = lit_search.search_by_topic(query, n=n, use_cache=not no_cache)
+    if raw:
+        import json
+        from dataclasses import asdict
+        print(json.dumps([asdict(p) for p in papers], indent=2, ensure_ascii=False))
+    else:
+        print(lit_search.format_for_prompt(papers))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,50 @@
+#!<home>/papers-net/.venv/bin/python
+"""SemDeDup — cross-paper overlap candidate detection.
+
+Usage:
+  bin/semdedup                  # run pass + show digest
+  bin/semdedup --threshold 0.8  # tighter cosine cutoff
+  bin/semdedup --digest         # show open overlaps only
+  bin/semdedup --lookback 60    # 60-day lookback window
+
+Reference: Abbas et al. arXiv:2303.09540.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import semdedup, worker  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--threshold", type=float, default=semdedup.DEFAULT_THRESHOLD)
+    p.add_argument("--lookback", type=int, default=semdedup.DEFAULT_LOOKBACK_DAYS)
+    p.add_argument("--digest", action="store_true",
+                   help="Just print the open-overlap digest, no new pass")
+    p.add_argument("--digest-days", type=int, default=7)
+    args = p.parse_args()
+
+    worker.load_env()
+
+    if not args.digest:
+        stats = semdedup.run(threshold=args.threshold,
+                             lookback_days=args.lookback)
+        print()
+        print(f"# semdedup pass  threshold={args.threshold} lookback={args.lookback}d")
+        print(f"  found:     {stats['n_pairs_found']} cross-paper pairs")
+        print(f"  persisted: {stats['n_persisted']} new candidates")
+
+    print()
+    print(semdedup.render_digest(lookback_days=args.digest_days))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,145 @@
+#!<home>/papers-net/.venv/bin/python
+"""papers — orchestrator CLI.
+
+Commands:
+  init                          initialize sqlite db
+  add ...                       register a workpacket
+  list [--paper X] [--status Y] list packets
+  show <id>                     packet detail + run history
+  cat <id> <run_id>             print a finding by run id (from `show`)
+"""
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db  # noqa: E402
+
+
+def cmd_init(args):
+    db.init()
+    print(f"initialized {db.DB_PATH}")
+
+
+def cmd_add(args):
+    if args.file:
+        body = Path(args.file).read_text()
+    elif not sys.stdin.isatty():
+        body = sys.stdin.read()
+    else:
+        print("error: prompt body required (--file or stdin)", file=sys.stderr)
+        sys.exit(1)
+
+    rel = f"packets/{args.paper}/{args.phase or '_'}/{args.id}.md"
+    p = ROOT / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fm_lines = [
+        "---",
+        f'title: "{args.title}"',
+        f"paper: {args.paper}",
+        f"phase: {args.phase}",
+        f"type: {args.type}",
+        f"assigned_to: {args.assigned_to}",
+        f"verify_by: {args.verify_by}",
+        f"depends_on: {args.depends_on}",
+        "---",
+        "",
+    ]
+    p.write_text("\n".join(fm_lines) + body if not body.startswith("---") else body)
+
+    db.add_packet(
+        pid=args.id, paper=args.paper, phase=args.phase, ptype=args.type,
+        title=args.title, prompt_path=rel,
+        assigned_to=args.assigned_to,
+        depends_on=args.depends_on or "",
+        verify_by=args.verify_by or "",
+        notes=args.notes or "",
+    )
+    print(f"added {args.id}  paper={args.paper} phase={args.phase} type={args.type}")
+    print(f"  → {rel}")
+
+
+def cmd_list(args):
+    rows = db.list_packets(args.paper, args.status)
+    if not rows:
+        print("(no packets)")
+        return
+    print(f"{'id':28s}  {'paper':8s}  {'phase':10s}  {'type':18s}  {'status':14s}  title")
+    print("-" * 110)
+    for r in rows:
+        print(f"{r['id']:28s}  {r['paper']:8s}  {r['phase']:10s}  "
+              f"{r['type']:18s}  {r['status']:14s}  {r['title'][:50]}")
+
+
+def cmd_show(args):
+    p = db.get_packet(args.id)
+    if not p:
+        print(f"no such packet: {args.id}", file=sys.stderr)
+        sys.exit(1)
+    fields = ["id", "paper", "phase", "type", "title", "assigned_to",
+              "verify_by", "depends_on", "status", "attempts", "prompt_path"]
+    for f in fields:
+        print(f"{f:12s} {p[f]}")
+    print()
+    print("runs:")
+    for r in db.runs_for(args.id):
+        cost = f"${r['cost_usd']:.4f}"
+        dur = f"{r['duration_sec']}s" if r['duration_sec'] else "?"
+        print(f"  [{r['id']}] {r['role']:8s} {r['provider']}:{r['model']:22s} "
+              f"{r['status']:8s} {cost:>9s} {dur:>5s}")
+        if r["result_path"]:
+            print(f"       → {r['result_path']}")
+        if r["error"]:
+            print(f"       ! {r['error'][:200]}")
+
+
+def cmd_cat(args):
+    rows = db.runs_for(args.id)
+    target = next((r for r in rows if r["id"] == args.run_id), None)
+    if not target:
+        print(f"no run id {args.run_id} for packet {args.id}", file=sys.stderr)
+        sys.exit(1)
+    if not target["result_path"]:
+        print("(run has no result file)", file=sys.stderr)
+        sys.exit(1)
+    print((ROOT / target["result_path"]).read_text())
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init")
+
+    a = sub.add_parser("add")
+    a.add_argument("--id", required=True)
+    a.add_argument("--paper", required=True)
+    a.add_argument("--phase", default="")
+    a.add_argument("--type", required=True)
+    a.add_argument("--title", required=True)
+    a.add_argument("--assigned-to", dest="assigned_to", required=True)
+    a.add_argument("--verify-by", dest="verify_by", default="")
+    a.add_argument("--depends-on", dest="depends_on", default="")
+    a.add_argument("--file", help="path to prompt body markdown")
+    a.add_argument("--notes", default="")
+
+    l = sub.add_parser("list")
+    l.add_argument("--paper")
+    l.add_argument("--status")
+
+    s = sub.add_parser("show")
+    s.add_argument("id")
+
+    c = sub.add_parser("cat")
+    c.add_argument("id")
+    c.add_argument("run_id", type=int)
+
+    args = ap.parse_args()
+    {"init": cmd_init, "add": cmd_add, "list": cmd_list,
+     "show": cmd_show, "cat": cmd_cat}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

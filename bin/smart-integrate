@@ -1,0 +1,88 @@
+#!<home>/papers-net/.venv/bin/python
+"""Smart paper-aware gem integrator.
+
+Replaces the mechanical filter (gem_integration_filter.py) with a 3-LLM
+panel that reads paper.tex + constitution.md + gem finding to decide
+KEEP/PARTIAL/REJECT per gem, with insertion hints.
+
+Usage:
+  bin/smart-integrate <paper>          # one paper, last 72h gems
+  bin/smart-integrate <paper> --hours 168 --max 50
+  bin/smart-integrate all              # all 4 active papers (pe/a/b/c)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+env_path = ROOT / ".env"
+if env_path.exists():
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+from lib import smart_integrator   # noqa: E402
+
+ALL_ACTIVE = ("pe", "a", "b", "c")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("paper", help="paper key (pe/a/b/c/bsc-*) or 'all'")
+    ap.add_argument("--hours", type=int, default=72)
+    ap.add_argument("--max", type=int, default=30,
+                    help="max candidate gems per paper")
+    args = ap.parse_args()
+
+    if args.paper == "all":
+        papers = ALL_ACTIVE
+    else:
+        papers = [args.paper]
+
+    grand_keep = []
+    grand_partial = []
+    grand_cost = 0.0
+
+    for p in papers:
+        print(f"\n=== {p} ===")
+        res = smart_integrator.evaluate_paper(
+            p, hours=args.hours, max_gems=args.max, log=print
+        )
+        grand_cost += res["cost_usd"]
+        for d in res["keep"]:
+            grand_keep.append(d)
+        for d in res["partial"]:
+            grand_partial.append(d)
+
+    print()
+    print("=" * 60)
+    print(f"=== TOTAL: KEEP={len(grand_keep)} PARTIAL={len(grand_partial)} ${grand_cost:.3f}")
+    print("=" * 60)
+    if grand_keep:
+        print()
+        print(f"=== KEEP gems with insertion hints ===")
+        for d in grand_keep:
+            print(f"  ✓ [{d.paper}] {d.title[:90]}")
+            print(f"      → {d.insertion_hint}")
+            print(f"      ∴ {d.rationale[:200]}")
+            if d.constitution_alignment:
+                print(f"      ⚖ {d.constitution_alignment[:140]}")
+    if grand_partial:
+        print()
+        print(f"=== PARTIAL gems (remark/footnote) ===")
+        for d in grand_partial[:8]:
+            print(f"  · [{d.paper}] {d.title[:90]}")
+            print(f"      → {d.insertion_hint}")
+
+
+if __name__ == "__main__":
+    main()

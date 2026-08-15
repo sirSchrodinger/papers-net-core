@@ -1,0 +1,50 @@
+#!<home>/papers-net/.venv/bin/python
+"""Semantic Entropy — confabulation detection by meaning-cluster entropy.
+
+Usage:
+  bin/semantic-entropy "<question>" [--n 5] [--temperature 0.8]
+
+Reference: Farquhar et al. Nature 630:625-630 (2024).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import semantic_entropy as se, worker  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("question")
+    p.add_argument("--n", type=int, default=5)
+    p.add_argument("--temperature", type=float, default=0.8)
+    p.add_argument("--sampler", default=se.DEFAULT_SAMPLER)
+    p.add_argument("--judge", default=se.DEFAULT_JUDGE)
+    p.add_argument("--out", default=None)
+    args = p.parse_args()
+
+    worker.load_env()
+    res = se.measure(
+        args.question, n_samples=args.n,
+        sampler_model=args.sampler, judge_model=args.judge,
+        temperature=args.temperature,
+    )
+    print()
+    print(res.summary())
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(res.to_dict(), indent=2,
+                                             ensure_ascii=False))
+        print(f"\nfull report → {args.out}")
+
+    return 0 if not res.flagged else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

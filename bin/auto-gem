@@ -1,0 +1,69 @@
+#!<home>/papers-net/.venv/bin/python
+"""Auto-classify already-verified packets into gem tiers.
+
+Heuristic:
+  GOLD   (3) — verified type=closed_form/theorem AND blocks ≥2 pending packets,
+                OR survived critic attack (spawned_by=critic:* AND verified)
+  SILVER (2) — verified type in {closed_form, theorem, citation_check}, OR
+                discussion-type with all 4-family rounds completed
+  BRONZE (1) — verified type=compute or research
+
+Skips packets that are already pinned. Idempotent.
+
+Run manually:
+  bin/auto-gem [--dry]
+"""
+from __future__ import annotations
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from lib import db   # noqa
+from lib.gem_score import score_packet, tier_for_score, count_dependents, gem_kind_for   # noqa
+
+
+def classify(p, dependent_count: int) -> int:
+    return tier_for_score(score_packet(p, dependent_count))
+
+
+def main():
+    dry = "--dry" in sys.argv
+    rescan = "--rescan" in sys.argv   # rescore already-pinned too
+    db.init()
+    n_pinned = {1: 0, 2: 0, 3: 0, 4: 0}
+    with db.conn() as c:
+        if rescan:
+            rows = c.execute("SELECT * FROM packets WHERE status='verified'").fetchall()
+        else:
+            rows = c.execute("SELECT * FROM packets WHERE status='verified' AND is_gem=0").fetchall()
+        print(f"scanning {len(rows)} verified packets {'(including pinned)' if rescan else '(unpinned only)'}")
+        for r in rows:
+            ndep = count_dependents(c, r["id"])
+            score = score_packet(r, ndep, c)
+            tier = tier_for_score(score)
+            if tier == 0:
+                continue
+            n_pinned[tier] += 1
+            print(f"  score={score:3} tier={tier} {r['id'][:48]:48} {r['type']:14} deps={ndep} {(r['title'] or '')[:45]}")
+            if not dry:
+                # Don't write a redundant 'auto-classified' note — it was the
+                # same string on every row and noise in the UI. Leave existing
+                # user-supplied notes alone (COALESCE preserves them).
+                kind = gem_kind_for(r)
+                # Upgrade-only: MAX() never demotes an already-earned tier and
+                # never unpins. A rescan that scores lower (e.g. a dependent was
+                # archived) leaves the gem where it was — pins are sticky, only
+                # promotions flow through. This is what lets --rescan run on the
+                # 30-min timer safely to converge stale bronze→silver gems.
+                c.execute(
+                    "UPDATE packets SET is_gem=1, gem_tier=MAX(COALESCE(gem_tier,0), ?), "
+                    "gem_kind=?, gem_pinned_at=COALESCE(gem_pinned_at, ?) WHERE id=?",
+                    (tier, kind, db.now(), r["id"]),
+                )
+    print(f"\n{'DRY RUN — would pin' if dry else 'pinned'}: "
+          f"{n_pinned[4]} ◆ diamond · {n_pinned[3]} ★ gold · {n_pinned[2]} ◆ silver · {n_pinned[1]} ● bronze")
+
+
+if __name__ == "__main__":
+    main()

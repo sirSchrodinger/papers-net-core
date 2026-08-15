@@ -1,0 +1,185 @@
+# Model roster. Roles describe what each model is good for; the orchestrator
+# picks `assigned_to` per packet from this map. Verify-by must come from a
+# DIFFERENT provider family than the primary (family_separation rule).
+#
+# Auth model after CLI consolidation:
+#   - claude_sub  : Anthropic Max subscription (claude CLI, $0 marginal)
+#   - openai      : ChatGPT Plus/Pro subscription (codex CLI, $0 marginal)
+#   - gemini      : Google OAuth free tier (gemini CLI, $0 — 60 RPM / 1000 RPD)
+#   - deepseek    : API key + balance ($0.14 input / $0.28 output per 1M tokens)
+#
+# Three of four providers cost $0 marginal. DeepSeek is the only paid path
+# but is the cheapest — keep it for cross-family verification.
+
+providers:
+  claude_sub:
+    type: subprocess
+    dialect: claude
+    family: anthropic
+    cost_marginal: 0
+    models:
+      sonnet:
+        cli_id: sonnet
+        roles: [bulk, write, integrate]
+        max_concurrent: 1
+      haiku:
+        cli_id: haiku
+        roles: [bulk]
+        max_concurrent: 2
+      fresh_opus:
+        cli_id: opus
+        roles: [critique, verify_high]
+        max_concurrent: 1
+        notes: "Cold-start opus session — for objective referee"
+      # fable-5: usage-credits-only on Max since 8 Jul 2026 (not $0) — do NOT map
+      # it here; Anthropic says it returns to subscriptions when capacity allows;
+      # re-check anthropic.com/news.
+      opus:
+        # v3.9.4 (8 Jul 2026): explicit alias — previously this only worked via the
+        # resolve() substring-collapse ("opus" in model name → fresh_opus).
+        cli_id: opus
+        roles: [critique, verify_high]
+        max_concurrent: 1
+
+  openai:
+    type: subprocess
+    dialect: codex
+    family: openai
+    cost_marginal: 0
+    # ChatGPT-account codex rejects 'gpt-5', 'gpt-5-codex', 'gpt-5-mini'.
+    # Verified working: 'gpt-5.5' and the implicit default.
+    models:
+      gpt-5.5:
+        cli_id: gpt-5.5
+        # 2026-07-10 (ev-server): verify_high REMOVED — gpt-5.5 is empirically the best
+        # PRIMARY (70% of its primaries reach 'verified', 77% verifier-AGREE, ~0 DISAGREE;
+        # best of all families), but the ChatGPT/codex account is rate-limited (160 calls/3h)
+        # and was hitting the cap in bursts. Reserving that scarce premium quota for primaries
+        # (where it wins) and moving verification to claude_sub/gemini/deepseek relieves the
+        # limit without downgrading the producer. Owner intuition ("GPT takes us further")
+        # confirmed by the data. Re-add verify_high only if the codex quota stops being the bottleneck.
+        roles: [primary_compute]
+        max_concurrent: 3
+      default:
+        cli_id: ""
+        roles: [bulk_verify, write]
+        max_concurrent: 5
+
+  gemini:
+    # 2026-06-24: free-OAuth gemini CLI backend shut down 18 Jun 2026. Migrated to the
+    # Antigravity CLI ("agy", ~/.local/bin/agy) via _call_gemini_cli in providers.py — keeps
+    # the free Google-OAuth tier. NEEDS a one-time `agy` interactive Google login; until that
+    # is confirmed gemini sits in usage.OFFLINE_PROVIDERS (calls reroute to live families).
+    # 2026-07-02: cli_id NOW pinned to agy display-name strings (verified via `agy models`);
+    # _call_gemini_cli passes `--model <cli_id>`. Empty cli_id => agy tier default (Gemini 3.5 Flash).
+    # agy currently serves only: "Gemini 3.5 Flash (Low/Medium/High)" and "Gemini 3.1 Pro (Low/High)".
+    type: subprocess
+    dialect: gemini
+    family: google
+    cost_marginal: 0
+    models:
+      gemini-3.1-pro:
+        cli_id: "Gemini 3.1 Pro (High)"
+        roles: [research, primary_compute, verify_high]
+        max_concurrent: 5
+      gemini-3.5-flash:
+        cli_id: "Gemini 3.5 Flash (Medium)"
+        roles: [bulk, verify_cheap]
+        max_concurrent: 5
+      # 2.5-pro / 2.5-flash keys kept for legacy packet rows; agy no longer serves
+      # a 2.5 model, so they alias to the current served equivalents (same pattern as
+      # deepseek-reasoner -> v4-pro). Prefer the 3.x keys for new packets.
+      gemini-2.5-pro:
+        cli_id: "Gemini 3.1 Pro (High)"
+        roles: [research, primary_compute, verify_high]
+        max_concurrent: 5
+      gemini-2.5-flash:
+        cli_id: "Gemini 3.5 Flash (Medium)"
+        roles: [bulk, verify_cheap]
+        max_concurrent: 5
+
+  deepseek:
+    type: api_litellm
+    family: deepseek
+    env_key: DEEPSEEK_API_KEY
+    # Migration note 3 May 2026: deepseek-reasoner / deepseek-chat
+    # legacy names retire 2026-07-24. Switched to v4-pro (reasoner successor)
+    # and v4-flash (chat successor). v4-pro = stronger reasoning, comparable
+    # token efficiency. New aliases preserved for backward-compat with old
+    # packets but route to the v4 endpoints.
+    models:
+      deepseek-v4-flash:
+        litellm_id: deepseek/deepseek-v4-flash
+        roles: [bulk, verify_cheap]
+        max_concurrent: 5
+      deepseek-v4-pro:
+        litellm_id: deepseek/deepseek-v4-pro
+        roles: [primary_compute, verify_high]
+        max_concurrent: 3
+      # Aliases (route to v4 endpoints, kept so legacy packet rows still work)
+      deepseek-chat:
+        litellm_id: deepseek/deepseek-v4-flash
+        roles: [bulk, verify_cheap]
+        max_concurrent: 5
+      deepseek-reasoner:
+        litellm_id: deepseek/deepseek-v4-pro
+        roles: [primary_compute, verify_high]
+        max_concurrent: 3
+
+  # ══ RETIRED 8 Jul 2026 (Alperen: "çok yiyor" — cost) ═══════════════════
+  # OpenRouter is in usage.OFFLINE_PROVIDERS: brains reject new spawns
+  # targeting it and the codex spillover no longer falls here. Entries are
+  # KEPT ONLY so historical packet/run rows still resolve — do not assign.
+  # DeepSeek is the sole paid leg now. Re-enable only on owner decision
+  # (remove from OFFLINE_PROVIDERS + fund credits).
+  # (History: v3.9.1 6 May "qwen 3 ile çok sağlam başlangıç"; glm-5.2 slot
+  # added 8 Jul morning, retired same day before ever firing.)
+  openrouter:
+    type: api_litellm
+    family: openrouter
+    env_key: OPENROUTER_API_KEY
+    models:
+      glm-5.2:
+        # added 8 Jul 2026: open-weight #1 (AAII v4.1 51 vs deepseek-v4-pro 44),
+        # ~gpt-5.5-xhigh agentic tier, $0.93/$3.00 per 1M
+        litellm_id: openrouter/z-ai/glm-5.2
+        roles: [primary_compute, verify_high]
+        max_concurrent: 2
+      qwen3-max:
+        # 8 Jul 2026: demoted to bulk — glm-5.2 takes the open-weight primary
+        # slot. Key kept so historical packet rows still resolve.
+        litellm_id: openrouter/qwen/qwen3-max
+        roles: [bulk]
+        max_concurrent: 2
+      qwen-2.5-max:
+        # 8 Jul 2026 comment fix: this routes to qwen-2.5-72b-instruct (a 72B
+        # instruct model), NOT Qwen 2.5 Max — mid-tier fallback, not GPT-4 tier.
+        litellm_id: openrouter/qwen/qwen-2.5-72b-instruct
+        roles: [primary_compute, verify_high]
+        max_concurrent: 2
+      gpt-5:
+        # 8 Jul 2026: pointed at gpt-5.5 for parity with codex primary; $5/$30 —
+        # rare-fire fallback slot. Key name kept as 'gpt-5' so old packet rows
+        # resolve; same fallback path that codex usage_limit triggers.
+        litellm_id: openrouter/openai/gpt-5.5
+        # family override: same vendor as codex gpt-5.5 — an openai primary
+        # must NOT count this as a cross-family verifier (worker family guard
+        # reads model-level 'family' first as of v3.9.4).
+        family: openai
+        roles: [primary_compute, verify_high]
+        max_concurrent: 1
+      mistral-large:
+        litellm_id: openrouter/mistralai/mistral-large
+        roles: [primary_compute, verify_high]
+        max_concurrent: 2
+
+verify_policy:
+  family_separation: true
+  high_stakes_types: [closed_form, citation_check, numerical_coincidence, theorem]
+  high_stakes_min_verifiers: 2
+  # 4 May: claude_sub weekly quota at 75% (refresh Saturday) — default critique
+  # rotated off claude_sub. fresh_opus only for explicit critical packets.
+  # 2026-07-02: was gemini-2.5-pro, which agy never actually served (--model was
+  # unset). Now pinned to gemini-3.1-pro — the strongest reasoning model on the
+  # Google AI Pro / Antigravity tier — for the default cross-family critique leg.
+  default_critique: gemini:gemini-3.1-pro

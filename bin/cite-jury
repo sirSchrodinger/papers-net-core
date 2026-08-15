@@ -1,0 +1,82 @@
+#!<home>/papers-net/.venv/bin/python
+"""Two-stage citation verifier: programmatic existence + 3-LLM jury attribution.
+
+Usage:
+  bin/cite-jury <paper.tex> [--bib refs.bib] [--max-jury N]
+
+Stage 1 — programmatic (always runs, free): every \\cite{key} in the .tex is
+resolved against arXiv / CrossRef / INSPIRE. Cite keys that don't resolve are
+flagged immediately (likely fabricated).
+
+Stage 2 — semantic jury (opt-in via --max-jury): for the most load-bearing
+cites that PASSED stage 1, a 3-LLM panel (claude_sub:fresh_opus +
+openai:gpt-5.5 + gemini:gemini-2.5-pro) votes on whether the cited paper
+actually supports the specific claim it's attached to.
+
+Reference for the jury pattern: Verga et al. "Replacing Judges with Juries"
+(arXiv:2404.18796). Reference for the failure mode this catches: OpenScholar
+(Asai et al. arXiv:2411.14199), %78-90 citation hallucination in GPT-4o for
+existing-paper-but-wrong-claim attributions.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import citation_verify  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("tex_path", help="Path to paper .tex (must contain \\cite{...} macros)")
+    p.add_argument("--bib", default=None, help="Optional separate .bib file (else parsed from .tex)")
+    p.add_argument("--max-jury", type=int, default=8,
+                   help="Max number of jury calls (each runs 3 LLMs in parallel). "
+                        "0 = programmatic only. Default: 8.")
+    args = p.parse_args()
+
+    if not Path(args.tex_path).is_file():
+        print(f"error: {args.tex_path} not found", file=sys.stderr)
+        return 2
+
+    report = citation_verify.verify_attributions(
+        args.tex_path, bib_path=args.bib,
+        max_jury_calls=args.max_jury,
+    )
+
+    prog = report["programmatic"]
+    print(f"# stage 1 — programmatic existence check")
+    print(f"  total: {prog['n_total']}  ✓ verified: {prog['n_verified']}  ✗ unverified: {prog['n_unverified']}")
+    for r in prog["results"]:
+        if not r["verified"]:
+            notes = "; ".join(r["notes"]) if r["notes"] else ""
+            print(f"  ✗ {r['key']:35s}  {notes}")
+
+    if report["attributions"]:
+        print()
+        print(f"# stage 2 — semantic jury (n={report['n_jury_calls']}, cost=${report['jury_cost_usd_total']:.3f})")
+        for a in report["attributions"]:
+            mark = {"YES": "✓", "PARTIAL": "≈", "NO": "✗", "UNDECIDED": "?"}.get(a["jury_verdict"], "?")
+            tally = ",".join(f"{k}={v}" for k, v in a["jury_tally"].items() if v > 0 and k != "UNPARSEABLE")
+            print(f"  {mark} {a['key']:30s} verdict={a['jury_verdict']:8s} ({a['jury_confidence']:6s}) tally=[{tally}] freq={a['frequency']}")
+            if a["jury_verdict"] in ("NO", "PARTIAL", "UNDECIDED"):
+                print(f"     claim: {a['claim'][:200]}")
+
+    out_path = Path(args.tex_path).with_suffix(".cite-jury.json")
+    out_path.write_text(json.dumps(report, indent=2))
+    print()
+    print(f"full report → {out_path}")
+
+    bad = (prog["n_unverified"]
+           + sum(1 for a in report["attributions"]
+                 if a["jury_verdict"] in ("NO", "UNDECIDED")))
+    return 0 if bad == 0 else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

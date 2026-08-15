@@ -1,0 +1,78 @@
+#!<home>/papers-net/.venv/bin/python
+"""PAL — verify a single numerical claim by LLM-generated sympy/numpy code.
+
+Usage:
+  bin/pal-check "<claim text>"
+  echo "<claim>" | bin/pal-check -
+
+Examples:
+  bin/pal-check "The integral from 0 to π/2 of sin(x)^2 dx equals π/4."
+  bin/pal-check "5! = 120 and 6! = 720."
+  bin/pal-check "The smallest prime > 10^10 is 10000000019."
+
+Reference: Gao et al. arXiv:2211.10435.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import pal  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("claim", help="The numerical claim. Use '-' to read stdin.")
+    p.add_argument("--coder", default="claude_sub:fresh_opus",
+                   help="Model that writes the verification code")
+    p.add_argument("--reviewer", default="openai:gpt-5.5",
+                   help="Different-family model that compares")
+    p.add_argument("--timeout", type=int, default=30,
+                   help="Sandbox CPU timeout in seconds")
+    p.add_argument("--show-code", action="store_true",
+                   help="Print the LLM-generated code in the report")
+    args = p.parse_args()
+
+    claim = sys.stdin.read() if args.claim == "-" else args.claim
+    claim = claim.strip()
+    if not claim:
+        print("error: empty claim", file=sys.stderr)
+        return 2
+
+    res = pal.verify(claim, coder_model=args.coder,
+                     reviewer_model=args.reviewer, timeout=args.timeout)
+
+    print()
+    mark = {"AGREE": "✓", "DISAGREE": "✗", "UNCLEAR": "?"}.get(res.verdict, "?")
+    print(f"# pal-check  {mark} {res.verdict}")
+    print(f"  claim:    {res.claim[:200]}")
+    print(f"  computed: {res.computed_value or '(none)'}")
+    if res.relative_error:
+        print(f"  rel err:  {res.relative_error}")
+    if res.note:
+        print(f"  note:     {res.note}")
+    print(f"  cost ${res.cost_usd:.4f}, elapsed {res.elapsed_sec:.1f}s, exit={res.exit_code}, timed_out={res.timed_out}")
+
+    if res.abstained:
+        print(f"  ABSTAIN: {res.last_line}")
+    if args.show_code:
+        print()
+        print("---generated code---")
+        print(res.code)
+        print()
+        print("---stdout---")
+        print(res.stdout[-1000:])
+        if res.stderr:
+            print("---stderr---")
+            print(res.stderr[-500:])
+
+    return {"AGREE": 0, "DISAGREE": 2}.get(res.verdict, 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

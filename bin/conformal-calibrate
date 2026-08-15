@@ -1,0 +1,37 @@
+#!<home>/papers-net/.venv/bin/python
+"""Calibrate conformal abstention threshold from past packet outcomes.
+
+Usage:
+  bin/conformal-calibrate              # α=0.10
+  bin/conformal-calibrate --alpha 0.05 # tighter (5% miscoverage)
+  bin/conformal-calibrate --status     # show current threshold
+"""
+from __future__ import annotations
+
+import argparse, sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from lib import conformal  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--alpha", type=float, default=0.10)
+    p.add_argument("--limit", type=int, default=500)
+    p.add_argument("--status", action="store_true")
+    args = p.parse_args()
+    if args.status:
+        print(f"current threshold: {conformal.current_threshold():.4f}")
+        print(f"enabled: {conformal.is_enabled()}")
+        return 0
+    res = conformal.calibrate(alpha=args.alpha, limit=args.limit)
+    print()
+    print(f"# conformal calibration  α={args.alpha}")
+    for k, v in res.to_dict().items():
+        print(f"  {k}: {v}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,70 @@
+#!<home>/papers-net/.venv/bin/python
+"""Chain-of-Verification fresh-thread audit (Dhuliawala 2309.11495).
+
+Usage:
+  bin/cove-check <path-to-draft.txt|.tex|.md> [--no-revise]
+
+Reads the draft file. Runs the full Factor+Revise CoVe pipeline:
+  1. Planner extracts 5 atomic verification questions.
+  2. 3-LLM rotating panel answers each question in its OWN fresh context
+     (no chain history — defeats hallucination snowballing).
+  3. Crosscheck compares verifier answers to draft expectations.
+  4. (Default) Reviser produces a corrected draft for any mismatches.
+
+Output: human-readable summary + full JSON to <draft>.cove.json
+Exit code: 0 if no disagreements, 2 otherwise.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import cove  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("draft_path", help="Path to draft file")
+    p.add_argument("--no-revise", action="store_true",
+                   help="Skip the revise stage (just plan+verify+crosscheck)")
+    p.add_argument("--target", default=None,
+                   help="Optional target tag for master_decisions audit row")
+    args = p.parse_args()
+
+    src = Path(args.draft_path)
+    if not src.is_file():
+        print(f"error: {src} not found", file=sys.stderr)
+        return 2
+    draft = src.read_text()
+    if not draft.strip():
+        print("error: empty draft", file=sys.stderr)
+        return 2
+
+    result = cove.run(
+        draft, revise=not args.no_revise,
+        target=args.target or src.name,
+    )
+
+    print()
+    print(result.summary())
+
+    out_path = src.with_suffix(src.suffix + ".cove.json")
+    out_path.write_text(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+    print()
+    print(f"full report → {out_path}")
+
+    if result.revised_draft:
+        revised_path = src.with_suffix(src.suffix + ".cove-revised" + src.suffix)
+        revised_path.write_text(result.revised_draft)
+        print(f"revised draft → {revised_path}")
+
+    return 0 if result.n_disagree == 0 else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,46 @@
+#!/bin/bash
+# 1-hour-after-deploy snapshot of all 4 v3.10 features:
+# lateral-spawn (master), explore-quota (director), deferred gate (worker),
+# lit-prefetch (literature packets). Writes a single timestamped block to
+# logs/lateral-watch.log so the next conversation can `cat` it for report.
+LOG=~/papers-net/logs/lateral-watch.log
+LOOP=$(ls -t ~/papers-net/logs/loop-*.log 2>/dev/null | head -1)
+{
+  echo
+  echo "============================================================"
+  echo "=== lateral-snap $(date -Iseconds) ==="
+  echo "============================================================"
+  echo
+  echo "--- (1) master project ticks (last hour, look for new_subs>0) ---"
+  grep -E "master:.*tick (start|ok)" "$LOOP" 2>/dev/null | tail -15
+  echo
+  echo "--- (2) propose_subpaper / lateral spawn events ---"
+  grep -iE "propose|new_subs|subpaper|orthogonal|CREATED sub-paper" "$LOOP" ~/papers-net/logs/cluster-detect.log 2>/dev/null | tail -25
+  echo
+  echo "--- (3) director explore-quota telemetry (tick #5+) ---"
+  grep -E "explore-quota" "$LOOP" 2>/dev/null | tail -12
+  echo
+  echo "--- (4) deferred packets (half-derivation gate) ---"
+  grep -E "→ deferred:|partial-gate" "$LOOP" 2>/dev/null | tail -12
+  echo
+  echo "--- (5) lit-prefetch hits (forward retrieval) ---"
+  grep -E "lit-prefetch" "$LOOP" 2>/dev/null | tail -8
+  echo
+  echo "--- (6) inline cite-gate hits (hallucination defense) ---"
+  grep -E "inline-cite-gate" "$LOOP" 2>/dev/null | tail -8
+  echo
+  echo "--- (7) packet status counts ---"
+  cd ~/papers-net && .venv/bin/python -c "
+from lib import db
+with db.conn() as c:
+    rows = c.execute(\"SELECT status, COUNT(*) FROM packets WHERE archived_at IS NULL AND paper LIKE 'mass-gap-1d%' GROUP BY status ORDER BY 2 DESC\").fetchall()
+    for r in rows: print(f'  {r[0]:14s} {r[1]}')
+print()
+print('  active directors/critics:')
+with db.conn() as c:
+    rows = c.execute(\"SELECT paper, role, last_tick_at, tick_count, spawn_count FROM directors WHERE project_id='mass-gap-1d' AND status='active' ORDER BY role\").fetchall()
+    for r in rows:
+        print(f\"    {r['role']:8s} {r['paper']:25s} last_tick={r['last_tick_at']} ticks={r['tick_count']} spawns={r['spawn_count']}\")
+"
+  echo
+} >> "$LOG" 2>&1

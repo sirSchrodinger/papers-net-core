@@ -1,0 +1,71 @@
+#!<home>/papers-net/.venv/bin/python
+"""Run NovBench 5-axis novelty assessment on a paper.
+
+Usage:
+  bin/novbench <paper.tex>
+  bin/novbench pe                              # shorthand: papers/pe/main.tex
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+env_path = ROOT / ".env"
+if env_path.exists():
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+from lib import novbench   # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("paper", help="paper key (pe/a/b/c) or path to .tex")
+    ap.add_argument("--paper-key", default="")
+    args = ap.parse_args()
+
+    arg = args.paper
+    if "/" not in arg and "." not in arg:
+        path = ROOT / "papers" / arg / "main.tex"
+        paper_key = arg
+    else:
+        path = Path(arg).resolve()
+        paper_key = args.paper_key or path.parent.name
+
+    if not path.exists():
+        print(f"ERROR: {path} not found", file=sys.stderr)
+        sys.exit(2)
+
+    print(f"[novbench] running on {path} (paper={paper_key})")
+    res = novbench.assess(
+        str(path),
+        paper=paper_key,
+        log=print,
+    )
+    print()
+    print(res.summary())
+    print()
+    print(f"=== final verdict: {res.final_verdict} ===")
+    print(f"average scores:")
+    for axis, score in res.avg_scores.items():
+        print(f"  {axis:14} {score:.2f}")
+    print()
+    valid = [o for o in res.opinions if not o.error]
+    if valid:
+        all_concerns = sorted({c for o in valid for c in o.concerns})
+        print(f"=== top concerns ({len(all_concerns)}) ===")
+        for c in all_concerns[:12]:
+            print(f"  · {c[:200]}")
+
+
+if __name__ == "__main__":
+    main()

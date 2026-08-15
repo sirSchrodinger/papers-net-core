@@ -1,0 +1,153 @@
+#!<home>/papers-net/.venv/bin/python
+"""Self-audit by fresh Opus.
+
+Reads recent run activity and finding texts, sends them to a fresh, isolated
+Opus session, asks for an outside-in audit. Writes the result as a report
+with scope='audit:48h' for browsing in the dashboard.
+
+Run by systemd timer every 6h. Manual: ~/papers-net/bin/audit
+"""
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db, providers  # noqa: E402
+
+WINDOW_HOURS = 48
+RESULT_TRUNCATE = 1500   # per finding text
+ERROR_TRUNCATE = 250
+
+
+def load_env() -> None:
+    p = ROOT / ".env"
+    if not p.exists():
+        return
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def truncate(text: str | None, limit: int) -> str:
+    if not text:
+        return ""
+    return text if len(text) <= limit else text[:limit] + "\n…[truncated]"
+
+
+def gather():
+    with db.conn() as c:
+        packets = c.execute(
+            "SELECT id, paper, phase, type, status, title, attempts "
+            "FROM packets WHERE updated_at > datetime('now', ?) "
+            "ORDER BY updated_at DESC",
+            (f"-{WINDOW_HOURS} hours",),
+        ).fetchall()
+        runs = c.execute(
+            "SELECT packet_id, role, provider, model, status, error, "
+            "duration_sec, completed_at, result_path "
+            "FROM runs WHERE started_at > datetime('now', ?) "
+            "ORDER BY started_at",
+            (f"-{WINDOW_HOURS} hours",),
+        ).fetchall()
+    return [dict(p) for p in packets], [dict(r) for r in runs]
+
+
+def build_user_prompt(packets, runs) -> str:
+    blocks: list[str] = []
+    blocks.append(f"# packets changed in last {WINDOW_HOURS}h ({len(packets)})\n")
+    for p in packets:
+        blocks.append(
+            f"- `{p['id']}` ({p['type']}) status={p['status']} "
+            f"attempts={p['attempts']}: {p['title']}"
+        )
+
+    by_packet: dict[str, list[dict]] = {}
+    for r in runs:
+        by_packet.setdefault(r["packet_id"], []).append(r)
+
+    blocks.append(f"\n# runs in last {WINDOW_HOURS}h ({len(runs)})")
+    for pid, rs in by_packet.items():
+        blocks.append(f"\n## packet `{pid}`")
+        for r in rs:
+            line = (
+                f"- {r['role']} via {r['provider']}:{r['model']} "
+                f"status={r['status']}"
+            )
+            if r.get("duration_sec") is not None:
+                line += f" dur={r['duration_sec']}s"
+            if r["status"] == "failed" and r.get("error"):
+                line += f"  error: {truncate(r['error'], ERROR_TRUNCATE)}"
+            blocks.append(line)
+            if r.get("result_path"):
+                p = ROOT / r["result_path"]
+                if p.exists():
+                    txt = p.read_text()
+                    blocks.append(f"\n```\n{truncate(txt, RESULT_TRUNCATE)}\n```")
+
+    blocks.append(
+        "\n# task\n\n"
+        "Audit this multi-model orchestration system as an outside reviewer. "
+        "Cover the following sections, in order:\n\n"
+        "1. **patterns** — what's working, what's failing repeatedly, "
+        "performance regressions across providers.\n"
+        "2. **content quality** (BSC packets in particular) — apply Alperen's "
+        "critical lens: postulate-clean derivations, philosophical / geometric "
+        "interpretation, fictitious-force-style framing of dark sector. Flag "
+        "any verified packet whose content smells like re-parametrisation, "
+        "reverse-engineering, or hand-wavy time-dependence on Γ. Cite the "
+        "packet id and quote the offending line.\n"
+        "3. **prompt refinements** — concrete edits, cite specific packet ids "
+        "and propose drop-in replacement text where useful.\n"
+        "4. **role re-assignment** — given each model's strengths "
+        "(gpt-5.5: multi-step reasoning; opus: principled critique + "
+        "long-form; gemini: web access + 1M context; deepseek: math king + "
+        "step verification), should any current packet's primary or verifier "
+        "be re-routed?\n"
+        "5. **architecture concerns** — brittleness, hidden coupling, "
+        "opportunities for richer cross-pollination between models.\n"
+        "6. **TOP-3 actionable items**, ranked by impact, each one specific "
+        "enough that a coder could implement without more questions.\n\n"
+        "Be rigorous and concrete. Cite ids and providers verbatim. The user "
+        "is on a max Claude plan and explicitly asked you to think deeply — "
+        "use full reasoning depth; do not hedge or shortcut."
+    )
+    return "\n".join(blocks)
+
+
+def main():
+    load_env()
+    db.init()
+
+    packets, runs = gather()
+    if not packets and not runs:
+        print("audit: nothing to audit (empty window)")
+        return
+
+    user_prompt = build_user_prompt(packets, runs)
+    system = (
+        "You are the outside-in auditor for papers-net, a multi-model "
+        "orchestration system the user is building to write physics papers. "
+        "You only see what is given. Be rigorous, specific, no vague "
+        "generalities. The user values blunt critique over politeness."
+    )
+
+    print(f"audit: window={WINDOW_HOURS}h packets={len(packets)} runs={len(runs)}")
+    print("audit: calling claude_sub:fresh_opus …")
+    result = providers.call("claude_sub:fresh_opus", system, user_prompt)
+    text = result["text"]
+
+    with db.conn() as c:
+        cur = c.execute(
+            "INSERT INTO reports (generated_at, scope, content) VALUES (?, ?, ?)",
+            (db.now(), f"audit:{WINDOW_HOURS}h", text),
+        )
+        rid = cur.lastrowid
+    print(f"audit: report #{rid} saved ({result['duration_sec']}s)")
+
+
+if __name__ == "__main__":
+    main()

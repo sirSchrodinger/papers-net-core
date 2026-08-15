@@ -1,0 +1,200 @@
+#!<home>/papers-net/.venv/bin/python
+"""Render gem summaries as a printable PDF (KaTeX rendered, paper-style).
+
+Usage:
+  bin/gems-pdf                 # top 2 gems by tier+score
+  bin/gems-pdf <pid> [<pid>..] # specific gems
+
+Pipeline:
+  1. For each gem id: fetch (or generate) summary via lib.gem_summary
+  2. Build a single self-contained HTML with KaTeX inline
+  3. Print to PDF via headless chrome
+  4. Drop into ~/Downloads/papers-net-gems-YYYY-MM-DD-HHMM.pdf
+"""
+from __future__ import annotations
+
+import datetime as dt
+import html
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import markdown as md  # noqa
+from lib import db, gem_summary  # noqa
+
+
+HTML_SHELL = """<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>papers-net · gem report</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/contrib/auto-render.min.js"
+  onload="renderMathInElement(document.body,{delimiters:[
+    {left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false},
+    {left:'\\\\[',right:'\\\\]',display:true},{left:'\\\\(',right:'\\\\)',display:false}
+  ],throwOnError:false});"></script>
+<style>
+  @page { size: A4; margin: 22mm 18mm 22mm 18mm; }
+  html, body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',
+                 Helvetica, Arial, sans-serif;
+               line-height: 1.55; color: #1a1a1a; font-size: 11.5pt; }
+  body { max-width: 168mm; margin: 0 auto; padding: 0; }
+  h1 { font-size: 20pt; margin: 0 0 4pt; letter-spacing: -0.3pt; }
+  h2 { font-size: 13.5pt; color: #2a2a2a; margin: 18pt 0 6pt;
+       border-bottom: 0.5pt solid #999; padding-bottom: 2pt; }
+  h3 { font-size: 11pt; color: #333; margin: 12pt 0 4pt; }
+  .meta { color: #666; font-size: 9.5pt; margin-bottom: 14pt;
+          border-bottom: 1pt solid #cccccc; padding-bottom: 8pt; }
+  .gem-block { page-break-inside: avoid; margin-top: 24pt; }
+  .gem-block + .gem-block { page-break-before: always; }
+  .gem-tier { display: inline-block; padding: 1pt 7pt; border-radius: 3pt;
+              font-size: 9.5pt; font-weight: 600; vertical-align: middle;
+              margin-left: 8pt; color: white; }
+  pre, code { background: #f5f5f5; border-radius: 3pt;
+              font-family: 'SF Mono', Menlo, Consolas, monospace; }
+  pre { padding: 8pt 10pt; overflow-x: auto; font-size: 9.5pt;
+        line-height: 1.45; }
+  code { padding: 1pt 4pt; font-size: 10pt; }
+  pre code { padding: 0; background: transparent; }
+  blockquote { border-left: 2pt solid #aaa; margin: 6pt 0;
+               padding: 2pt 0 2pt 10pt; color: #444; }
+  ul, ol { padding-left: 22pt; }
+  li { margin: 2pt 0; }
+  hr { border: none; border-top: 0.5pt solid #ccc; margin: 18pt 0; }
+  .footer { margin-top: 30pt; padding-top: 8pt; border-top: 0.5pt solid #ccc;
+            font-size: 8.5pt; color: #888; text-align: center; }
+  .katex-display { margin: 0.6em 0 !important; }
+</style>
+</head><body>
+<h1>papers-net · gem report</h1>
+<div class="meta">{header}</div>
+{body}
+<div class="footer">papers-net &middot; auto-generated &middot; {ts}</div>
+</body></html>"""
+
+
+TIER_INFO = {
+    1: ("bronze",  "#cd7f32"),
+    2: ("silver",  "#9c9c9c"),
+    3: ("gold",    "#c9a13b"),
+    4: ("diamond", "#3b9bcc"),
+}
+
+
+def fetch_gem(pid: str, log) -> dict | None:
+    p = db.get_packet(pid)
+    if not p or not p["is_gem"]:
+        log(f"  skip {pid}: not a gem")
+        return None
+    text = gem_summary.generate_for(pid, log=log)
+    if not text:
+        log(f"  skip {pid}: summary generation failed")
+        return None
+    return {
+        "id": pid, "title": p["title"], "paper": p["paper"],
+        "tier": p["gem_tier"] or 1, "type": p["type"],
+        "summary_md": text, "summary_html": md.markdown(
+            text, extensions=["fenced_code", "tables"]),
+    }
+
+
+def render_html(gems: list[dict], header: str) -> str:
+    blocks = []
+    for g in gems:
+        tname, tcolor = TIER_INFO.get(g["tier"], ("?", "#888"))
+        blocks.append(f"""
+<div class="gem-block">
+  <h1>{html.escape(g['title'])}
+    <span class="gem-tier" style="background:{tcolor}">{tname.upper()}</span>
+  </h1>
+  <div class="meta">
+    paper: <code>{html.escape(g['paper'])}</code> &nbsp;·&nbsp;
+    type: <code>{html.escape(g['type'])}</code> &nbsp;·&nbsp;
+    id: <code>{html.escape(g['id'])}</code>
+  </div>
+  {g['summary_html']}
+</div>""")
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    return HTML_SHELL.replace("{header}", html.escape(header)) \
+                     .replace("{body}", "\n".join(blocks)) \
+                     .replace("{ts}", ts)
+
+
+def html_to_pdf(html_path: Path, pdf_path: Path, log) -> bool:
+    """Print headless chrome HTML → PDF."""
+    cmd = [
+        "google-chrome", "--headless", "--disable-gpu", "--no-sandbox",
+        "--no-pdf-header-footer",
+        "--virtual-time-budget=30000",
+        f"--print-to-pdf={pdf_path}",
+        f"file://{html_path.absolute()}",
+    ]
+    log(f"  rendering {pdf_path.name} via headless chrome...")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        log(f"  chrome stderr: {proc.stderr[:300]}")
+        return False
+    return pdf_path.exists() and pdf_path.stat().st_size > 0
+
+
+def pick_top_gems(n: int = 2) -> list[str]:
+    """Top by tier desc, then priority_score desc, then created."""
+    with db.conn() as c:
+        rows = c.execute(
+            "SELECT id FROM packets WHERE is_gem=1 "
+            "ORDER BY gem_tier DESC, priority_score DESC, gem_pinned_at DESC "
+            "LIMIT ?", (n,)
+        ).fetchall()
+    return [r["id"] for r in rows]
+
+
+def main():
+    db.init()
+    args = sys.argv[1:]
+    pids = args if args else pick_top_gems(2)
+    if not pids:
+        print("no gems to render")
+        return
+
+    def log(msg): print(msg)
+
+    log(f"fetching {len(pids)} gem summaries...")
+    gems = []
+    for pid in pids:
+        g = fetch_gem(pid, log)
+        if g:
+            gems.append(g)
+            log(f"  ✓ {pid} ({g['tier']}-{g['type']})")
+    if not gems:
+        log("no summaries — abort")
+        sys.exit(1)
+
+    header = f"top {len(gems)} gem(s) — generated {dt.datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    html_text = render_html(gems, header)
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".html", delete=False) as f:
+        f.write(html_text)
+        html_path = Path(f.name)
+
+    out_dir = Path.home() / "Downloads"
+    out_dir.mkdir(exist_ok=True)
+    fname = f"papers-net-gems-{dt.datetime.now().strftime('%Y-%m-%d-%H%M')}.pdf"
+    pdf_path = out_dir / fname
+
+    ok = html_to_pdf(html_path, pdf_path, log)
+    html_path.unlink(missing_ok=True)
+
+    if ok:
+        log(f"\n✓ PDF written: {pdf_path}  ({pdf_path.stat().st_size // 1024}KB)")
+    else:
+        log("\nPDF generation FAILED")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,33 @@
+#!<home>/papers-net/.venv/bin/python
+"""Auditor — MASFT-driven failure recovery (Cemri 2503.13657 + PALADIN 2509.25238).
+
+Usage:
+  bin/auditor-run                 # last 24h
+  bin/auditor-run --hours 168     # last 7 days
+  bin/auditor-run --min-count 3   # require 3+ occurrences before flagging
+"""
+from __future__ import annotations
+
+import argparse, sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from lib import auditor, worker  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--hours", type=int, default=24)
+    p.add_argument("--min-count", type=int, default=2)
+    p.add_argument("--model", default=auditor.DEFAULT_MODEL)
+    args = p.parse_args()
+    worker.load_env()
+    res = auditor.run(model=args.model, hours=args.hours, min_count=args.min_count)
+    print()
+    for k, v in res.items():
+        print(f"  {k}: {v}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

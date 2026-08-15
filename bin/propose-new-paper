@@ -1,0 +1,187 @@
+#!<home>/papers-net/.venv/bin/python
+"""Detect gem clusters that don't fit existing papers — propose a new
+director + paper to the master.
+
+Algorithm:
+  1. Load all content gems (gem_kind='content', tier ≥ 2) across all papers.
+  2. Compute a 384-dim sentence-transformers embedding for each gem (title +
+     truncated body). Cache via lib/embeddings.
+  3. For each existing paper, compute the centroid (mean embedding of its
+     content gems).
+  4. For each gem, compute its max-cosine to ANY paper centroid. Gems whose
+     max is < 0.55 are "orthogonal" — they don't fit any current paper.
+  5. Cluster the orthogonal gems via greedy cosine-≥0.65 grouping.
+  6. Clusters with ≥4 members → emit `propose_new_paper` mailbox to
+     master::root. The master tick (24h cadence) reviews the proposal and
+     can spawn a new director via governance.
+
+Run:
+  bin/propose-new-paper [--dry-run] [--min-cluster 4] [--orthogonal-cutoff 0.55]
+
+Output: one `propose_new_paper` mailbox per surviving cluster (live), or a
+human-readable report (--dry-run).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from collections import defaultdict
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db, embeddings as emb, mailbox  # noqa
+
+
+def load_content_gems():
+    with db.conn() as c:
+        rows = list(c.execute(
+            "SELECT id, paper, title, gem_tier, notes, prompt_path "
+            "FROM packets WHERE is_gem=1 AND gem_kind='content' "
+            "AND gem_tier >= 2 AND archived_at IS NULL"
+        ))
+    return [dict(r) for r in rows]
+
+
+def gem_text(g: dict) -> str:
+    parts = [g.get("title", "") or "", (g.get("notes") or "")[:400]]
+    pp = g.get("prompt_path")
+    if pp:
+        f = ROOT / pp if not pp.startswith("/") else Path(pp)
+        if f.exists():
+            try:
+                parts.append(f.read_text(errors="ignore")[:1500])
+            except Exception:
+                pass
+    return "\n".join(parts)[:3000]
+
+
+def centroid(vecs: list[list[float]]) -> list[float] | None:
+    if not vecs:
+        return None
+    n = len(vecs[0])
+    out = [0.0] * n
+    for v in vecs:
+        for i in range(n):
+            out[i] += v[i]
+    return [x / len(vecs) for x in out]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--dry-run", action="store_true",
+                    help="report proposals; don't emit mailbox")
+    ap.add_argument("--min-cluster", type=int, default=4)
+    ap.add_argument("--orthogonal-cutoff", type=float, default=0.55,
+                    help="gems with max cosine to any paper centroid below this are orthogonal")
+    ap.add_argument("--cluster-cutoff", type=float, default=0.65,
+                    help="cosine threshold for clustering orthogonal gems")
+    args = ap.parse_args()
+    db.init()
+
+    gems = load_content_gems()
+    if len(gems) < 8:
+        print(f"only {len(gems)} content gems (tier ≥ 2) — too few to cluster")
+        return
+
+    # Embed all gems (one-shot batch — cache hit on repeats)
+    texts = [gem_text(g) for g in gems]
+    vecs = emb.embed_many(texts)
+    by_gem = []
+    for g, v in zip(gems, vecs):
+        if v: by_gem.append((g, v))
+    print(f"embedded {len(by_gem)}/{len(gems)} gems")
+
+    # Per-paper centroids (existing semantic anchors)
+    by_paper_vecs = defaultdict(list)
+    for g, v in by_gem:
+        by_paper_vecs[g["paper"]].append(v)
+    centroids = {p: centroid(vs) for p, vs in by_paper_vecs.items() if len(vs) >= 2}
+    print(f"paper centroids: {sorted(centroids.keys())}")
+
+    # For each gem, max cosine against any paper centroid OTHER than its own
+    orthogonal = []
+    for g, v in by_gem:
+        max_other = 0.0
+        for p, c in centroids.items():
+            if p == g["paper"]:
+                continue
+            sim = emb.cosine(v, c)
+            if sim > max_other: max_other = sim
+        # Also compare to OWN paper centroid
+        own_sim = emb.cosine(v, centroids[g["paper"]]) if g["paper"] in centroids else 0.0
+        # Orthogonal if BOTH own-paper similarity is low AND no other paper claims it
+        # i.e. it's a poor fit for its own paper too
+        max_any = max(own_sim, max_other)
+        if max_any < args.orthogonal_cutoff:
+            orthogonal.append((g, v, max_any))
+    print(f"orthogonal gems (max cosine < {args.orthogonal_cutoff}): {len(orthogonal)}")
+
+    if not orthogonal:
+        print("no orthogonal gems — all gems fit existing papers")
+        return
+
+    # Greedy cosine-≥cluster_cutoff clustering of orthogonal gems
+    clusters = []
+    used = set()
+    for i, (g, v, _) in enumerate(orthogonal):
+        if g["id"] in used:
+            continue
+        cluster = [(g, v)]
+        used.add(g["id"])
+        for j, (g2, v2, _) in enumerate(orthogonal):
+            if i == j or g2["id"] in used:
+                continue
+            sim = emb.cosine(v, v2)
+            if sim >= args.cluster_cutoff:
+                cluster.append((g2, v2))
+                used.add(g2["id"])
+        if len(cluster) >= args.min_cluster:
+            clusters.append(cluster)
+    print(f"viable clusters (≥{args.min_cluster} members): {len(clusters)}")
+
+    if not clusters:
+        return
+
+    # Emit proposals
+    for ci, cluster in enumerate(clusters, 1):
+        titles = [g["title"][:80] for g, _ in cluster]
+        gem_ids = [g["id"] for g, _ in cluster]
+        print(f"\n=== cluster {ci} ({len(cluster)} gems) ===")
+        for t in titles:
+            print(f"  · {t}")
+
+        if args.dry_run:
+            continue
+
+        subject = (f"propose new paper: {len(cluster)}-gem orthogonal cluster")
+        body = (
+            f"Detected {len(cluster)} gems (tier ≥ 2 content) whose max "
+            f"semantic cosine to ANY existing paper centroid is below "
+            f"{args.orthogonal_cutoff}. They form a tight intra-cluster "
+            f"≥{args.cluster_cutoff} cosine group. The cluster suggests a "
+            f"new paper / new director.\n\n"
+            f"## member gems\n"
+            + "\n".join(f"- {g['id']}: {g['title']}" for g, _ in cluster)
+            + "\n\n## proposed action\n"
+            + "Spawn a new director with goal derived from the cluster's "
+            "shared theme. Critic and paper-tex skeleton creation follows "
+            "via governance.execute_split if you want to split off content "
+            "from existing papers, or simply add a new dir + skeleton tex."
+        )
+        try:
+            mailbox.emit(
+                "proposer::cluster-detect", "master::root",
+                "propose_new_paper",
+                subject, body, priority="high",
+                thread_id=f"propose-{int(__import__('time').time())}",
+            )
+            print(f"  → emitted propose_new_paper to master::root")
+        except Exception as e:
+            print(f"  emit failed: {e}")
+
+
+if __name__ == "__main__":
+    main()

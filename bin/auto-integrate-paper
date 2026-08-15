@@ -1,0 +1,311 @@
+#!<home>/papers-net/.venv/bin/python
+"""Auto-integrate KEEP-verdict gems into the paper main.tex.
+
+For each paper:
+  1. Load `gem_kind=content`, `gem_tier >= 1`, not-yet-integrated gems
+     pinned in the last --hours window (default 168h = 7 days).
+  2. Run gem_integration_filter — only KEEP verdicts proceed.
+  3. If ≥2 KEEP gems: synthesize an integration paragraph via MoA
+     (quota-safe panel: openai/gemini/deepseek; no claude_sub).
+  4. Backup main.tex → main.tex.bak.<ts>; insert before \\end{document}
+     under a clearly-marked auto block; recompile pdflatex.
+  5. On compile fail: restore from backup.
+  6. On success: stamp `integrated_at` + `integrated_marker` on each gem.
+
+Safeguards:
+  - Per-paper cap: ≤1 auto-section per run (no runaway append).
+  - --dry-run prints what would happen without writing.
+  - Auto-block is fenced with `% AUTO-INTEGRATED-START gems=[ids]`
+    so the user can grep + remove a block by id list.
+  - Filter REJECT/DEMOTE excluded; only KEEP.
+
+Usage:
+  bin/auto-integrate-paper [--paper pe] [--hours 24] [--dry-run] [--max-gems 5]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import db, brains, moa  # noqa
+from lib.gem_integration_filter import evaluate_gem  # noqa
+
+
+# Quota-safe MoA panel (no claude_sub — emergency budget). Cross-family.
+SAFE_PANEL = (
+    "openai:gpt-5.5",
+    "gemini:gemini-2.5-pro",
+    "deepseek:deepseek-v4-pro",
+)
+SAFE_AGGREGATOR = "openai:gpt-5.5"
+
+PAPER_PATHS = {
+    "pe":                 Path.home() / "pinney-ermakov-paper",
+    "a":                  Path.home() / "smoothness-A",
+    "b":                  Path.home() / "smoothness-B",
+    "c":                  Path.home() / "smoothness-C",
+    "bsc-postulates":     ROOT / "papers" / "bsc-postulates",
+    "bsc-perturbations":  ROOT / "papers" / "bsc-perturbations",
+    "bsc-relic":          ROOT / "papers" / "bsc-relic",
+    # v3.9.2 (6 May): mass-gap-1d-main eklendi — verified gem'ler
+    # 6h cron'da paper.tex'e MoA-synthesized subsection olarak girer.
+    "mass-gap-1d-main":   ROOT / "papers" / "mass-gap-1d-main",
+    "conformal-bandit":   ROOT / "papers" / "conformal-bandit",
+}
+
+ALL_PAPERS = list(PAPER_PATHS.keys())
+
+
+def find_main_tex(paper_dir: Path) -> Path | None:
+    for c in ("main_v0_4.tex", "main.tex", "Paper_I.tex", "paper.tex"):
+        f = paper_dir / c
+        if f.exists():
+            return f
+    for f in paper_dir.glob("*.tex"):
+        if "_DEPRECATED" in f.name:
+            continue
+        return f
+    return None
+
+
+def gather_keep_gems(paper: str, hours: int, max_gems: int) -> list[dict]:
+    """Pull tier≥2 content gems pinned in the window, NOT yet integrated.
+    Run gem_integration_filter; return only KEEP verdicts."""
+    cutoff = f"datetime('now','-{int(hours)} hours')"
+    with db.conn() as c:
+        rows = list(c.execute(
+            f"SELECT * FROM packets WHERE is_gem=1 AND gem_kind='content' "
+            f"AND gem_tier >= 2 AND archived_at IS NULL "
+            f"AND (integrated_at IS NULL OR integrated_at = '') "
+            f"AND paper=? AND gem_pinned_at > {cutoff} "
+            f"ORDER BY gem_tier DESC, gem_pinned_at DESC",
+            (paper,)
+        ))
+    keep = []
+    for r in rows:
+        verdict = evaluate_gem(dict(r), target_paper=paper)
+        if verdict["verdict"] == "KEEP":
+            keep.append(dict(r))
+        if len(keep) >= max_gems:
+            break
+    return keep
+
+
+def build_synthesis_prompt(paper: str, gems: list[dict]) -> str:
+    parts = [
+        f"You are integrating verified findings into the LaTeX source of paper "
+        f"`{paper}`. Produce ONE coherent LaTeX block (a `\\subsection` plus "
+        f"its body) that integrates the {len(gems)} gem-finding(s) below "
+        f"into a single self-contained passage suitable for direct insertion "
+        f"into the paper. Output rules:",
+        "",
+        "1. Output ONLY raw LaTeX — no markdown fences, no preamble, no commentary.",
+        "2. Begin with `\\subsection{...}` and a short `\\label{subsec:auto-...}`",
+        "3. Keep the prose tight and avoid hand-waving — this is paper-grade text.",
+        "4. Do NOT redefine theorem environments. Use existing ones (lemma, theorem, remark).",
+        "5. Do NOT cite arXiv IDs you cannot verify. Use placeholder `\\cite{REF_NEEDED}` only if necessary.",
+        "6. Do NOT add a section opener if the gems all bear on one specific argument; just one cohesive subsection.",
+        "7. End with a single blank line. No `\\end{document}` — the integrator handles that.",
+        "8. This is a TWO-COLUMN paper (~3.25in columns). Break any wide display "
+        "equation so it never runs off the column: single equation -> "
+        "`\\begin{equation}\\begin{aligned} ... \\end{aligned}\\end{equation}` "
+        "(keeps ONE number); avoid long single-line `=`-chains. Use `figure*` / "
+        "`table*` for anything needing full page width.",
+        "",
+        "## paper context",
+        f"Paper key: `{paper}`",
+        "",
+        "## gems to integrate",
+    ]
+    for i, g in enumerate(gems, 1):
+        title = (g.get("title") or "").strip()
+        notes = (g.get("notes") or "")[:400]
+        parts.append(f"### gem {i}: {title}")
+        if notes.strip():
+            parts.append(f"notes: {notes}")
+        # Try to attach the primary finding excerpt
+        try:
+            findings_dir = ROOT / "findings" / paper
+            for f in findings_dir.rglob(f"{g['id']}-primary*.md"):
+                excerpt = f.read_text(errors="ignore")[:2400]
+                parts.append("primary finding:")
+                parts.append(excerpt)
+                break
+        except Exception:
+            pass
+        parts.append("")
+    return "\n".join(parts)
+
+
+def insert_auto_block(main_tex: Path, gems: list[dict], block_text: str) -> str:
+    """Insert block_text just before `\\end{document}`. Returns the marker
+    string used to fence the auto-block (so we can stamp gems with it)."""
+    src = main_tex.read_text(encoding="utf-8")
+    if r"\end{document}" not in src:
+        raise RuntimeError(f"no \\end{{document}} in {main_tex}")
+    ts = int(time.time())
+    gem_ids = ",".join(g["id"] for g in gems)
+    marker = f"AUTO[{ts}]"
+    fence_open = (
+        f"\n%==============================================================\n"
+        f"% AUTO-INTEGRATED-START {marker} gems=[{gem_ids}]\n"
+        f"% Generated: {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ts))}\n"
+        f"% Provenance: bin/auto-integrate-paper, MoA quota-safe panel\n"
+        f"%==============================================================\n"
+    )
+    fence_close = (
+        f"\n%==============================================================\n"
+        f"% AUTO-INTEGRATED-END {marker}\n"
+        f"%==============================================================\n"
+    )
+    insertion = fence_open + block_text.strip() + fence_close
+    new_src = src.replace(r"\end{document}", insertion + "\n\\end{document}")
+    main_tex.write_text(new_src, encoding="utf-8")
+    return marker
+
+
+def compile_pdflatex(main_tex: Path, log) -> bool:
+    """Run pdflatex twice; return True if exit 0 + main.pdf produced."""
+    paper_dir = main_tex.parent
+    for pass_n in (1, 2):
+        try:
+            r = subprocess.run(
+                ["pdflatex", "-interaction=nonstopmode", "-halt-on-error",
+                 main_tex.name],
+                cwd=str(paper_dir), capture_output=True, timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            log(f"  pdflatex pass {pass_n} TIMEOUT after 180s")
+            return False
+        if r.returncode != 0:
+            log(f"  pdflatex pass {pass_n} EXIT {r.returncode}")
+            log(r.stdout.decode(errors="ignore")[-1500:])
+            return False
+    pdf_path = paper_dir / (main_tex.stem + ".pdf")
+    if not pdf_path.exists():
+        log("  pdflatex finished but no PDF found")
+        return False
+    return True
+
+
+def stamp_integrated(gems: list[dict], marker: str, log) -> None:
+    now = db.now()
+    with db.conn() as c:
+        for g in gems:
+            c.execute(
+                "UPDATE packets SET integrated_at=?, integrated_marker=? WHERE id=?",
+                (now, marker, g["id"]),
+            )
+        c.commit()
+    log(f"  stamped {len(gems)} gems with integrated_marker={marker}")
+
+
+def integrate_paper(paper: str, *, hours: int, max_gems: int, dry_run: bool,
+                    log=print) -> dict:
+    paper_dir = PAPER_PATHS.get(paper)
+    if not paper_dir or not paper_dir.exists():
+        return {"paper": paper, "status": "skipped", "reason": "paper dir missing"}
+    main_tex = find_main_tex(paper_dir)
+    if not main_tex:
+        return {"paper": paper, "status": "skipped", "reason": "no main.tex"}
+
+    gems = gather_keep_gems(paper, hours, max_gems)
+    if len(gems) < 2:
+        return {"paper": paper, "status": "skipped",
+                "reason": f"only {len(gems)} KEEP gems (need ≥2)",
+                "n_keep": len(gems)}
+
+    log(f"[{paper}] {len(gems)} KEEP gems will be integrated")
+    for g in gems:
+        log(f"  · tier{g['gem_tier']} {g['id'][:48]} | {g['title'][:90]}")
+    if dry_run:
+        return {"paper": paper, "status": "dry-run",
+                "n_gems": len(gems), "gem_ids": [g["id"] for g in gems]}
+
+    # Synthesise via MoA
+    prompt = build_synthesis_prompt(paper, gems)
+    log(f"[{paper}] running MoA synthesis ({len(prompt)} chars prompt, "
+        f"safe panel: {','.join(SAFE_PANEL)})")
+    try:
+        result = moa.run(prompt, panel=SAFE_PANEL,
+                          aggregator=SAFE_AGGREGATOR, log=log,
+                          target=f"auto-integrate:{paper}")
+    except Exception as e:
+        return {"paper": paper, "status": "fail",
+                "reason": f"MoA crashed: {e}"}
+    block_text = (result.final.text or "").strip()
+    if "\\subsection" not in block_text and "\\section" not in block_text:
+        return {"paper": paper, "status": "fail",
+                "reason": "MoA output had no \\subsection/section"}
+
+    # Backup
+    ts = int(time.time())
+    backup = main_tex.with_suffix(f".tex.bak.{ts}")
+    shutil.copy2(main_tex, backup)
+    log(f"[{paper}] backup → {backup.name}")
+
+    # Insert + compile
+    try:
+        marker = insert_auto_block(main_tex, gems, block_text)
+    except Exception as e:
+        return {"paper": paper, "status": "fail",
+                "reason": f"insert failed: {e}", "backup": str(backup)}
+    log(f"[{paper}] inserted auto-block {marker}; compiling pdflatex")
+    if not compile_pdflatex(main_tex, log):
+        log(f"[{paper}] compile FAILED — rolling back from backup")
+        shutil.copy2(backup, main_tex)
+        return {"paper": paper, "status": "fail",
+                "reason": "pdflatex compile failed; rolled back",
+                "backup": str(backup), "marker": marker}
+
+    # Stamp gems
+    stamp_integrated(gems, marker, log)
+    return {
+        "paper": paper, "status": "ok",
+        "n_gems": len(gems), "marker": marker,
+        "cost_usd": getattr(result, "cost_usd_total", 0),
+        "elapsed_sec": getattr(result, "elapsed_sec", 0),
+        "backup": str(backup),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--paper", default=None,
+                    help="single paper key; default = all")
+    ap.add_argument("--hours", type=int, default=168,
+                    help="lookback window for gem_pinned_at (default 168h=7d). "
+                         "Wider window catches earlier high-tier gems that the "
+                         "old 24h cutoff was silently dropping (e.g. 3-day-old "
+                         "SILVER content awaiting integration).")
+    ap.add_argument("--max-gems", type=int, default=5,
+                    help="max gems per paper per run (cap on insert size)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="report what would be integrated; don't write")
+    args = ap.parse_args()
+    db.init()  # ensures integrated_at column exists
+
+    targets = [args.paper] if args.paper else ALL_PAPERS
+    out = []
+    for p in targets:
+        try:
+            r = integrate_paper(p, hours=args.hours, max_gems=args.max_gems,
+                                dry_run=args.dry_run)
+        except Exception as e:
+            r = {"paper": p, "status": "crash", "reason": str(e)}
+        out.append(r)
+        print(f"[{p}] → {r}")
+    print()
+    print(json.dumps(out, indent=2))
+
+
+if __name__ == "__main__":
+    main()

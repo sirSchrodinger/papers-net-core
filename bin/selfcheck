@@ -1,0 +1,67 @@
+#!<home>/papers-net/.venv/bin/python
+"""SelfCheckGPT — sample-consistency hallucination detection.
+
+Usage:
+  bin/selfcheck <primary-finding-path> --question "<the original question>"
+                                       [--n 5] [--threshold 0.5]
+
+Reference: Manakul et al. arXiv:2303.08896.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import selfcheck  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("primary_path", help="Path to the primary finding text file")
+    p.add_argument("--question", required=True,
+                   help="The original question/prompt that produced this primary")
+    p.add_argument("--system", default="",
+                   help="The original system prompt (optional)")
+    p.add_argument("--n", type=int, default=5, help="N samples (default 5)")
+    p.add_argument("--threshold", type=float, default=0.5)
+    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--sampler", default="claude_sub:fresh_opus")
+    p.add_argument("--judge", default="openai:gpt-5.5")
+    args = p.parse_args()
+
+    src = Path(args.primary_path)
+    if not src.is_file():
+        print(f"error: {src} not found", file=sys.stderr)
+        return 2
+    primary = src.read_text()
+
+    res = selfcheck.run(
+        prompt_system=args.system,
+        prompt_user=args.question,
+        primary_text=primary,
+        n_samples=args.n,
+        sampler_model=args.sampler,
+        judge_model=args.judge,
+        threshold=args.threshold,
+        temperature=args.temperature,
+        target=src.name,
+    )
+
+    print()
+    print(res.summary())
+
+    out = src.with_suffix(src.suffix + ".selfcheck.json")
+    out.write_text(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+    print()
+    print(f"full report → {out}")
+
+    return 0 if res.n_flagged == 0 else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

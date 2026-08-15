@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Gemini-2.5-pro quota watchdog.
+
+Polls gemini-2.5-pro every 30 min. When it transitions from exhausted to
+available, logs the recovery and pokes the dispatcher so stuck conflict
+packets re-enter the verify queue immediately instead of waiting for the
+next director debounce.
+"""
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path("<home>/papers-net")
+LOG = ROOT / "logs" / "gemini-quota.log"
+STATE = ROOT / "logs" / "gemini-quota.state"
+MODEL = "gemini-2.5-pro"
+
+
+def now_utc():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def writelog(msg: str) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(f"{now_utc().isoformat(timespec='seconds')} {msg}\n")
+
+
+def find_gemini() -> str | None:
+    """Locate gemini binary. Prefer PATH; fall back to globbing nvm dirs
+    since systemd user units run with a minimal PATH."""
+    from shutil import which
+    p = which("gemini")
+    if p:
+        return p
+    import glob
+    for cand in sorted(glob.glob("<home>/.nvm/versions/node/*/bin/gemini"), reverse=True):
+        if Path(cand).exists():
+            return cand
+    return None
+
+
+def probe() -> tuple[bool, str]:
+    """Returns (available, detail). Probe with a 1-token request."""
+    bin_path = find_gemini()
+    if not bin_path:
+        return False, "gemini binary not found on system"
+    env = dict(os.environ)
+    env.setdefault("TERM", "xterm-256color")
+    # Ensure nvm node bin is on PATH so gemini can find node runtime
+    nvm_bin = str(Path(bin_path).parent)
+    env["PATH"] = nvm_bin + ":" + env.get("PATH", "")
+    try:
+        r = subprocess.run(
+            [bin_path, "-m", MODEL, "-p", "ok"],
+            capture_output=True, text=True, timeout=45, env=env,
+        )
+        if r.returncode == 0:
+            return True, (r.stdout.strip() or "")[:60]
+        # Failure: parse error report for quota signature
+        err = (r.stderr or "")[:300]
+        return False, err.replace("\n", " ")
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    except Exception as e:
+        return False, f"exec error: {e}"
+
+
+def read_state() -> str:
+    if STATE.exists():
+        try:
+            return STATE.read_text().strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def write_state(s: str) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(s)
+
+
+def kick_dispatcher() -> None:
+    """Reset conflict packets that have gemini-2.5-pro as verifier so they
+    get re-verified now that quota is back."""
+    import sqlite3
+    db_path = ROOT / "state.db"
+    try:
+        with sqlite3.connect(str(db_path), timeout=10) as c:
+            cur = c.execute(
+                "SELECT id FROM packets WHERE status='conflict' "
+                "AND verify_by LIKE '%gemini-2.5-pro%' "
+                "AND archived_at IS NULL"
+            )
+            ids = [r[0] for r in cur.fetchall()]
+            if not ids:
+                writelog("kick: no stuck conflict packets — system already moved on")
+                return
+            # Reset to primary_done so verifiers re-run, drop attempts to 0 so
+            # full verifier retry budget is available.
+            c.executemany(
+                "UPDATE packets SET status='primary_done', attempts=0, "
+                "updated_at=? WHERE id=?",
+                [(now_utc().isoformat(), pid) for pid in ids],
+            )
+            writelog(f"kick: reset {len(ids)} stuck conflict packets -> primary_done: {ids}")
+    except Exception as e:
+        writelog(f"kick error: {e}")
+
+
+def main() -> None:
+    available, detail = probe()
+    prev = read_state()
+    cur_state = "ok" if available else "exhausted"
+
+    if available and prev != "ok":
+        writelog(f"✓ {MODEL} BACK ONLINE (was: {prev or 'unknown'})")
+        kick_dispatcher()
+    elif not available and prev != "exhausted":
+        writelog(f"✗ {MODEL} exhausted: {detail[:200]}")
+    # else: silent — same state as before
+
+    write_state(cur_state)
+
+
+if __name__ == "__main__":
+    main()

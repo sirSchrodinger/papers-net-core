@@ -1,0 +1,62 @@
+#!<home>/papers-net/.venv/bin/python
+"""MAST — classify recent failure events into Cemri 2503.13657 14-mode taxonomy.
+
+Usage:
+  bin/mast-classify              # classify last-24h unlabeled failures
+  bin/mast-classify --hours 168  # last 7 days
+  bin/mast-classify --dashboard  # show rolling tally only (no new classify)
+
+Run as cron (daily) for monthly failure-mode dashboard.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import mast, worker  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--hours", type=int, default=24,
+                   help="Lookback window for unclassified failures")
+    p.add_argument("--limit", type=int, default=50,
+                   help="Max events to classify per run")
+    p.add_argument("--model", default="claude_sub:haiku",
+                   help="Classifier model")
+    p.add_argument("--dashboard", action="store_true",
+                   help="Just show the rolling dashboard, no new classifications")
+    p.add_argument("--dashboard-hours", type=int, default=168,
+                   help="Dashboard window")
+    args = p.parse_args()
+
+    worker.load_env()
+
+    if not args.dashboard:
+        result = mast.run_batch(hours=args.hours, limit=args.limit,
+                                model=args.model)
+        print()
+        print(f"# classified {result['n']} events  (cost ${result['cost_usd']:.4f})")
+        for mid, n in sorted(result["tally"].items(),
+                             key=lambda kv: -kv[1]):
+            label = next((m[1] for m in mast.MODES if m[0] == mid), mid)
+            print(f"  {mid:>5s}  ×{n:<3d}  {label}")
+
+    db = mast.dashboard(hours=args.dashboard_hours)
+    print()
+    print(f"# rolling dashboard ({args.dashboard_hours}h, total={db['total']})")
+    if not db["by_mode"]:
+        print("  (no classifications yet)")
+    for r in db["by_mode"]:
+        print(f"  {r['mode_id']:>5s}  ×{r['n']:<3d}  {r.get('mode_name','')}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

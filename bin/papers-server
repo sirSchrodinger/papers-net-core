@@ -1,0 +1,45 @@
+#!/bin/bash
+# Start the papers-net dashboard. Idempotent — re-running while server is up is a no-op,
+# then opens (or refocuses) the browser tab.
+
+PORT=9876
+ROOT="$HOME/papers-net"
+PIDFILE="$ROOT/logs/server.pid"
+LOG="$ROOT/logs/server.log"
+URL="http://127.0.0.1:$PORT/"
+
+mkdir -p "$ROOT/logs"
+
+is_up() {
+  curl -fs --max-time 1 "$URL/api/stats" > /dev/null 2>&1
+}
+
+if ! is_up; then
+  if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+    kill "$(cat "$PIDFILE")" 2>/dev/null || true
+    sleep 1
+  fi
+  cd "$ROOT"
+  nohup "$ROOT/.venv/bin/uvicorn" \
+      server.app:app --host 127.0.0.1 --port "$PORT" \
+      --log-level warning \
+      >> "$LOG" 2>&1 &
+  echo $! > "$PIDFILE"
+  # wait up to 20s for the server to come up (uvicorn cold-start with deps)
+  for _ in $(seq 1 100); do
+    sleep 0.2
+    if is_up; then break; fi
+  done
+fi
+
+if ! is_up; then
+  echo "papers-net server failed to start. See $LOG"
+  exit 1
+fi
+
+# Open in default browser (best-effort; do nothing if no DISPLAY)
+if [ -n "$DISPLAY" ] || [ -n "$WAYLAND_DISPLAY" ]; then
+  xdg-open "$URL" > /dev/null 2>&1 &
+fi
+
+echo "papers-net up at $URL"

@@ -1,0 +1,426 @@
+#!<home>/papers-net/.venv/bin/python
+"""Long-lived event loop (Day 6 daemon).
+
+Replaces the 5-min systemd timer with a continuously-running service:
+  - Workers drain priority queue every 5s (when there's pending work)
+  - Dispatcher fires on every batch of unhandled events (debounced 10s)
+  - Strategist runs hourly OR on hot strategy_needed event (gated by min_persist)
+  - Director/critic ticks fire reactively via dispatcher, no time gate
+
+Total tick latency for a critic_attack → director_handler: ≤30s
+(was 5-10 min in the old timer model).
+
+Run as systemd service (papers-loop.service) — see install:
+  systemctl --user enable --now papers-loop.service
+
+Stop the old timer first:
+  systemctl --user disable --now papers-tick.timer
+"""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import signal
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import (db, worker, strategist, director, critic, brains,  # noqa: E402
+                 mailbox, dispatcher, events as ev, policy, usage,
+                 shutdown as _shutdown)
+
+# Cadences
+# Token-weighted budget (Claude Max 20x ~4.5M tokens/5h, cache_read 0.1×).
+# Most calls reuse cached paper context → real cost ~0.7-1.5M / 5h at this pace.
+# director 30min × 7 = 14/h; critic 90min × 7 = 4.7/h; strategist 180min;
+# fresh_opus weighted ~ 7-10/h tokens within budget.
+WORKER_PULL_SEC = 5
+DISPATCHER_DEBOUNCE_SEC = 10
+STRATEGIST_INTERVAL_MIN = 1440    # v3.6.2 emergency (4 May 13:30 UTC): claude_sub Opus weekly cap at 95.6% (239/250 calls), 11 remaining; 24h cadence = 1 call/day × 5 days to Saturday = 5 calls used, 6-call buffer left.
+HEARTBEAT_SEC = 300
+
+# v3.6.1 (4 May): 10→16 PARALLEL, 14→22 LIMIT.
+# Pool caps bumped (critical 3→4, normal 5→8, scavenger 2→4 = 16 slots).
+PARALLEL_WORKERS = 16
+WORKER_LIMIT = 22
+
+# v3.6 (4 May): periodic director/critic wake-up. Pure debounce-gated; this
+# does not bypass the 60min director / 90min critic debounce, only gives
+# brains a chance to fire when no event-driven trigger arrives (e.g. all
+# packets are stuck in 'conflict' status — a deadlock observed on 4 May).
+PERIODIC_BRAIN_INTERVAL_SEC = 600       # check every 10 minutes
+
+POOL_ORDER = ["critical", "normal", "scavenger"]
+
+
+_stop = threading.Event()
+
+
+def main():
+    worker.load_env()
+    db.init()
+    # v3.8 (5 May): startup cleanup. Reset 'running' / 'verifying' /
+    # 'primary_done' packets to 'pending' so a previous SIGKILL'd worker's
+    # in-flight rows don't remain stuck. Belt-and-suspenders with shutdown
+    # cleanup below — the latter is best-effort under SQLite contention,
+    # this one runs unconditionally on every fresh start.
+    try:
+        import sqlite3
+        with db.conn() as c:
+            cur = c.execute(
+                "UPDATE packets SET status='pending', updated_at=? "
+                "WHERE status IN ('running','verifying','primary_done')"
+            , (db.now(),))
+            n_reset = cur.rowcount
+        if n_reset:
+            print(f"{db.now()} === startup cleanup: {n_reset} stuck packet(s) reset to pending ===", flush=True)
+    except Exception as e:
+        print(f"{db.now()} === startup cleanup failed: {e} ===", flush=True)
+
+    log_path = ROOT / "logs" / f"loop-{dt.datetime.now().strftime('%Y-%m-%d')}.log"
+    log_path.parent.mkdir(exist_ok=True)
+    log_f = open(log_path, "a", buffering=1)
+    log_lock = threading.Lock()
+
+    def log(msg: str):
+        line = f"{db.now()} {msg}"
+        with log_lock:
+            try:
+                print(line, flush=True)
+            except Exception:
+                pass
+            # v3.9.2 (6 May): worker thread races against shutdown's
+            # log_f.close(). If file is closed, write would raise
+            # "I/O operation on closed file" → thread crashes with traceback.
+            # Silently swallow so daemon shutdown is clean and threads
+            # exit gracefully on subsequent iterations.
+            try:
+                if not log_f.closed:
+                    log_f.write(line + "\n")
+            except (ValueError, OSError):
+                pass
+
+    def shutdown(*_):
+        # KRİTİK: signal handler MUST be fast + non-blocking. DB UPDATE
+        # would take busy_timeout (30s) under worker contention and block
+        # _stop.set(), causing SIGKILL before clean exit. So just flag and
+        # let main thread do cleanup after worker_thread.join (below).
+        log("=== loop received signal — shutting down gracefully ===")
+        _stop.set()
+        # Process-wide flag so spawn loops in dispatcher / _periodic_brain_sweep
+        # break between brain ticks (each tick can run 143s+).
+        _shutdown.signal_shutdown()
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    log(f"=== loop start (PARALLEL_WORKERS={PARALLEL_WORKERS}, "
+        f"limit={WORKER_LIMIT}, dream={brains.is_dream_mode()}) ===")
+
+    last_dispatch = 0.0
+    last_strategist = 0.0
+    last_heartbeat = 0.0
+    last_periodic_brain = 0.0
+    # v3.9.2 (6 May): per-project master tick (non-bsc projects). 90 min
+    # cadence — strategic, conservative, usually no-op. Fires the orthogonal-
+    # thread sub-paper auto-create logic in lib/master.run_project_tick.
+    last_master_proj_tick = 0.0
+    MASTER_PROJECT_TICK_SEC = int(os.environ.get("MASTER_PROJECT_TICK_SEC", "5400"))
+    pool_caps = _load_pool_caps()
+
+    # v3.6 (4 May): worker drain runs in its own thread so director ToT /
+    # critic ticks (which can each take 5+ min) don't starve packet
+    # execution. The main loop owns strategist/dispatcher/sweep; the worker
+    # thread owns _drain_pools_parallel.  Both share `_stop` for shutdown.
+    def _worker_thread_main():
+        while not _stop.is_set():
+            try:
+                stats = _drain_pools_parallel(WORKER_LIMIT, pool_caps, log)
+                if stats["primary"] or stats["verify"]:
+                    log(f"workers: {stats}")
+            except Exception as e:
+                log(f"worker drain failed: {e}")
+            _stop.wait(WORKER_PULL_SEC)
+    worker_thread = threading.Thread(
+        target=_worker_thread_main, name="papers-worker-drain",
+        daemon=True,
+    )
+    worker_thread.start()
+    log("[worker-thread] started in parallel with main loop")
+
+    while not _stop.is_set():
+        now = time.time()
+
+        # 0.5) Per-project master tick (non-bsc projects). 90min cadence.
+        # Conservative — usually no-op; auto-creates sub-papers when an
+        # orthogonal thread emerges from verified findings.
+        if (now - last_master_proj_tick) >= MASTER_PROJECT_TICK_SEC:
+            try:
+                from lib import projects as _proj, master as _master
+                for p in _proj.list_projects(active_only=True):
+                    if p["key"] == "bsc":
+                        continue   # bsc handled by master.run_tick()
+                    try:
+                        _master.run_project_tick(p["key"], log)
+                    except Exception as e:
+                        log(f"master:{p['key']} tick failed: {e}")
+                last_master_proj_tick = now
+            except Exception as e:
+                log(f"project master tick scheduling failed: {e}")
+
+        # 1) Strategist — rare, expensive, sets policy. Hot event bypasses gate.
+        m = db.get_master()
+        if m:
+            since_min = _minutes_since(m["last_tick_at"])
+            hot = ev.has_hot("strategy_needed", handler_id="strategist")
+            due = since_min >= STRATEGIST_INTERVAL_MIN
+            if (due or hot) and not policy.locked_by_persist():
+                try:
+                    strategist.run(log)
+                    last_strategist = now
+                except Exception as e:
+                    log(f"strategist failed: {e}")
+
+        # 2) Dispatcher — cheap, frequent (every 10s when events pending).
+        if (now - last_dispatch) >= DISPATCHER_DEBOUNCE_SEC:
+            try:
+                pol = policy.current()
+                policy.recompute_all_pending(pol, dream=brains.is_dream_mode())
+                stats = dispatcher.run(log=log)
+                if stats.get("events_processed"):
+                    log(f"[dispatcher] {stats}")
+                last_dispatch = now
+            except Exception as e:
+                log(f"dispatcher failed: {e}")
+
+        # 3) Workers — now run in their own thread (started above), so the
+        # main loop can spend 5+ min in a director ToT pass without starving
+        # the packet drain. The main-loop iteration is brain-only from here.
+
+        # 3.5) Periodic brain sweep — fixes the "everything stuck in conflict
+        # state, no events firing, directors silent" deadlock that hits when
+        # workers run out of pending work but conflict packets need a director
+        # follow-up. Per-row debounce (60min director, 90min critic) prevents
+        # over-firing; this just gives them a chance to wake up when there are
+        # no event-driven triggers. Reference for the broader pattern:
+        # MASFT FM-1.5 'Unaware of termination conditions' — a multi-agent
+        # system that only reacts to external events stops when the events
+        # stop coming.
+        if (now - last_periodic_brain) >= PERIODIC_BRAIN_INTERVAL_SEC:
+            try:
+                _periodic_brain_sweep(log)
+                last_periodic_brain = now
+            except Exception as e:
+                log(f"periodic brain sweep failed: {e}")
+
+        # 4) Heartbeat (logs liveness; useful for systemd watchdog later)
+        if (now - last_heartbeat) >= HEARTBEAT_SEC:
+            try:
+                snap = usage.snapshot()
+                log(f"♥ heartbeat — usage: " + ", ".join(
+                    f"{p}={int(v['utilization']*100)}%" for p, v in snap.items()))
+                last_heartbeat = now
+            except Exception:
+                pass
+
+        # Sleep — short, interruptible
+        _stop.wait(WORKER_PULL_SEC)
+
+    log("=== loop stopped (waiting for worker thread to finish) ===")
+    try:
+        worker_thread.join(timeout=10.0)
+    except Exception:
+        pass
+    log("=== worker thread joined ===")
+    # v3.8 (5 May): in-flight cleanup AFTER worker thread exits — so we
+    # don't compete for the SQLite write lock with the worker's last
+    # update. Resets 'running' / 'verifying' / 'primary_done' packets
+    # touched in the last 30 min back to 'pending' for clean re-pickup.
+    try:
+        with db.conn() as c:
+            cur = c.execute(
+                "UPDATE packets SET status='pending', updated_at=? "
+                "WHERE status IN ('running','verifying','primary_done') "
+                "AND julianday('now') - julianday(updated_at) <= 0.5/24.0",
+                (db.now(),),
+            )
+            log(f"=== in-flight cleanup: {cur.rowcount} packet(s) reset to pending ===")
+    except Exception as e:
+        log(f"=== in-flight cleanup failed: {e} ===")
+    log_f.close()
+
+
+def _load_pool_caps() -> dict:
+    caps = {p: 1 for p in POOL_ORDER}
+    try:
+        with db.conn() as c:
+            for r in c.execute("SELECT pool, capacity FROM pool_slots").fetchall():
+                caps[r["pool"]] = max(1, int(r["capacity"]))
+    except Exception:
+        pass
+    return caps
+
+
+def _minutes_since(ts: str | None) -> float:
+    if not ts:
+        return 1e9
+    try:
+        t = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return (dt.datetime.now(dt.timezone.utc) - t).total_seconds() / 60.0
+    except Exception:
+        return 1e9
+
+
+def _periodic_brain_sweep(log,
+                          max_directors: int = 3,
+                          max_critics: int = 6) -> None:
+    """Wake up directors/critics whose debounce has elapsed AND whose paper
+    has unresolved work. Breaks the event-driven deadlock when no
+    packet_conflict / critic_attack events are coming because no workers
+    have anything to settle.
+
+    Per-sweep cap (max_directors=1, max_critics=2) keeps each sweep
+    bounded — director ticks under ToT can run 2-3 min each, so unbounded
+    sweeps would block the worker drain. Round-robin via "longest time
+    since last tick" ensures every brain gets a chance.
+    """
+    from lib import dispatcher as _disp
+    from lib import director as _dir, critic as _crit
+
+    with db.conn() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM directors WHERE status='active' "
+            "ORDER BY role, paper"
+        ).fetchall()]
+
+    # Build candidate list with (time-since-last-tick, role, row, debounce).
+    # Pre-filter by debounce + unresolved-work check.
+    candidates = []
+    for row in rows:
+        role = row["role"]
+        paper_field = row["paper"]
+        if role == "director":
+            paper = paper_field
+            debounce = _disp.DIRECTOR_DEBOUNCE_MIN
+            inbox_id = f"director::{paper}"
+        elif role == "critic":
+            paper = paper_field.split("-critic")[0]
+            debounce = _disp.CRITIC_DEBOUNCE_MIN
+            if "-critic-" in paper_field:
+                focus = paper_field.split("-critic-", 1)[1]
+                inbox_id = f"critic-{focus}::{paper}"
+            else:
+                inbox_id = f"critic::{paper}"
+        else:
+            continue
+
+        mins = _disp._minutes_since_last_tick_by_key(paper_field)
+        if mins < debounce:
+            continue
+
+        # v3.6.2 cold-start exemption: a freshly-unpaused brain (tick_count==0,
+        # last_tick_at NULL) has no open work and no inbox by definition — the
+        # event-driven dispatcher path needs an upstream packet event to fire
+        # it, but no event will ever come because the brain has not spawned
+        # anything. Bypass the n_work/n_inbox gate for first tick so the brain
+        # can produce its initial explore-direction / fill-gap packets and
+        # self-bootstrap into the normal cycle.
+        cold_start = (row.get("tick_count") or 0) == 0 and not row.get("last_tick_at")
+
+        if not cold_start:
+            with db.conn() as c:
+                n_work = c.execute(
+                    "SELECT COUNT(*) FROM packets "
+                    "WHERE paper=? AND status IN ('pending','primary_done',"
+                    "'verifying','conflict') AND archived_at IS NULL",
+                    (paper,),
+                ).fetchone()[0]
+                n_inbox = c.execute(
+                    "SELECT COUNT(*) FROM agent_messages "
+                    "WHERE to_agent=? AND kind IN ('attack_notice','assignment',"
+                    "'finding','reply','consult','consult_reply') "
+                    "AND replied=0 AND archived_at IS NULL",
+                    (inbox_id,),
+                ).fetchone()[0]
+            if n_work == 0 and n_inbox == 0:
+                continue
+        candidates.append((mins, role, row, paper, paper_field))
+
+    # Longest-waiting first
+    candidates.sort(key=lambda t: -t[0])
+
+    n_fired_dir = n_fired_crit = 0
+    for mins, role, row, paper, paper_field in candidates:
+        if _shutdown.is_shutting_down():
+            log(f"[periodic-brain] shutdown — stopping after {n_fired_dir}d/{n_fired_crit}c")
+            break
+        if role == "director":
+            if n_fired_dir >= max_directors:
+                continue
+        else:
+            if n_fired_crit >= max_critics:
+                continue
+        try:
+            if role == "director":
+                _dir.run_tick(row, log)
+                n_fired_dir += 1
+            else:
+                _crit.run_tick(row, log)
+                n_fired_crit += 1
+        except Exception as e:
+            log(f"[periodic-brain] {role}:{paper_field} crashed: {e}")
+
+    if n_fired_dir or n_fired_crit:
+        log(f"[periodic-brain] fired {n_fired_dir} director(s) + "
+            f"{n_fired_crit} critic(s) (skipped {len(candidates)-n_fired_dir-n_fired_crit} eligible)")
+
+
+def _drain_pools_parallel(limit: int, caps: dict, log) -> dict:
+    """Pull packets from pools in priority order, run in thread pool."""
+    profile = worker.read_power_profile()
+    if profile == "paused":
+        return {"primary": 0, "verify": 0, "skipped": "paused"}
+    if profile == "shared":
+        avail = worker.available_memory_mb()
+        if avail < worker.SHARED_MEM_THRESHOLD_MB:
+            return {"primary": 0, "verify": 0, "skipped": "low-mem"}
+
+    primary_ready = []
+    verify_ready = []
+    slots_p = slots_v = limit
+    for pool in POOL_ORDER:
+        if slots_p > 0:
+            n = min(caps[pool], slots_p)
+            new = db.claim_next(pool=pool, limit=n)
+            primary_ready.extend(new); slots_p -= len(new)
+        if slots_v > 0:
+            n = min(caps[pool], slots_v)
+            new = db.packets_needing_verify_priority(limit=n, pool=pool)
+            verify_ready.extend(new); slots_v -= len(new)
+
+    if not primary_ready and not verify_ready:
+        return {"primary": 0, "verify": 0}
+
+    n_primary = n_verify = 0
+    with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as ex:
+        futs = {ex.submit(worker.run_primary, p, log): ("primary", p["id"])
+                for p in primary_ready}
+        futs.update({ex.submit(worker.run_verifies, p, log): ("verify", p["id"])
+                     for p in verify_ready})
+        for f in as_completed(futs):
+            kind, pid = futs[f]
+            try:
+                if f.result():
+                    if kind == "primary": n_primary += 1
+                    else: n_verify += 1
+            except Exception as e:
+                log(f"  {kind} {pid} crashed: {e}")
+    return {"primary": n_primary, "verify": n_verify}
+
+
+if __name__ == "__main__":
+    main()

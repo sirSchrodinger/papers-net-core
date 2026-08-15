@@ -1,0 +1,22 @@
+#!/bin/bash
+# DEPRECATED 2026-07-08: targets papers-loop.service which was deprecated 2026-05-10;
+# restart-after-quota also flipped power-profile to night (removes RAM guard). Resume path = the 6 papers-*.timers.
+# Wait for Claude Max 5h window to reset, then resume daemon overnight.
+# Usage: nohup bin/restart-after-quota WAIT_MIN > logs/restart.log 2>&1 &
+
+set -e
+WAIT_MIN="${1:-150}"   # default 2h30min (gives ~30min buffer past Claude reset)
+
+ROOT="<home>/papers-net"
+mkdir -p "$ROOT/logs"
+LOG="$ROOT/logs/restart-overnight.log"
+
+echo "$(date -Iseconds) starting wait — $WAIT_MIN min until daemon resumes" >> "$LOG"
+sleep "$((WAIT_MIN * 60))"
+
+echo "$(date -Iseconds) wait done — flipping power-profile + starting daemon" >> "$LOG"
+echo "night" > "$ROOT/state/power-profile"
+systemctl --user start papers-loop.service >> "$LOG" 2>&1 || \
+  echo "$(date -Iseconds) systemctl start FAILED" >> "$LOG"
+
+echo "$(date -Iseconds) daemon resumed; sustainable gates: dir=45min critic=90min strategist=180min" >> "$LOG"

@@ -1,0 +1,60 @@
+#!/bin/bash
+# Launch papers-net as a chromeless desktop app.
+#   - Starts uvicorn in background if not already running (idempotent)
+#   - Opens Chrome in --app mode → no address bar, no tabs, separate taskbar entry
+#   - Server keeps running after window close (systemd timer still uses it)
+
+set -e
+PORT=9876
+ROOT="$HOME/papers-net"
+PIDFILE="$ROOT/logs/server.pid"
+URL="http://127.0.0.1:$PORT/"
+USER_DATA="$ROOT/logs/chrome-app-profile"
+
+mkdir -p "$ROOT/logs" "$USER_DATA"
+
+is_up() { curl -fs --max-time 1 "${URL}api/stats" >/dev/null 2>&1; }
+
+if ! is_up; then
+  if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+    kill "$(cat "$PIDFILE")" 2>/dev/null || true
+    sleep 1
+  fi
+  cd "$ROOT"
+  nohup "$ROOT/.venv/bin/uvicorn" \
+      server.app:app --host 127.0.0.1 --port "$PORT" \
+      --log-level warning \
+      >> "$ROOT/logs/server.log" 2>&1 &
+  echo $! > "$PIDFILE"
+  for _ in $(seq 1 100); do
+    sleep 0.2
+    if is_up; then break; fi
+  done
+fi
+
+if ! is_up; then
+  command -v notify-send >/dev/null && \
+    notify-send "papers-net" "Server failed to start. See $ROOT/logs/server.log"
+  exit 1
+fi
+
+# Pick a Chromium-family browser (Chrome > Chromium > Brave > Edge > Opera)
+APP_BROWSER=""
+for b in google-chrome chromium chromium-browser brave-browser microsoft-edge opera; do
+  if command -v "$b" >/dev/null 2>&1; then APP_BROWSER="$b"; break; fi
+done
+
+if [ -z "$APP_BROWSER" ]; then
+  command -v xdg-open >/dev/null && xdg-open "$URL" >/dev/null 2>&1 &
+  exit 0
+fi
+
+# Launch as standalone app window with isolated profile and matching WM class
+exec "$APP_BROWSER" \
+  --app="$URL" \
+  --user-data-dir="$USER_DATA" \
+  --class=papers-net \
+  --name=papers-net \
+  --no-default-browser-check \
+  --no-first-run \
+  >/dev/null 2>&1

@@ -1,0 +1,74 @@
+#!<home>/papers-net/.venv/bin/python
+"""Mixture-of-Agents — 2-layer × 3-agent + aggregator for high-stakes prose.
+
+Usage:
+  bin/moa-write < prompt.txt              # read prompt from stdin
+  bin/moa-write --prompt "<text>"         # inline prompt
+  bin/moa-write --prompt-file abstract-prompt.md
+
+Reference: Wang et al. arXiv:2406.04692.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import moa, worker  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--prompt", default=None,
+                   help="Inline prompt text (use --prompt-file or stdin otherwise)")
+    p.add_argument("--prompt-file", default=None,
+                   help="Path to file containing the prompt")
+    p.add_argument("--target", default=None,
+                   help="Optional audit-log target tag")
+    p.add_argument("--out", default=None,
+                   help="Where to write the final paragraph (default: stdout)")
+    args = p.parse_args()
+
+    worker.load_env()
+
+    if args.prompt:
+        prompt = args.prompt
+    elif args.prompt_file:
+        prompt = Path(args.prompt_file).read_text()
+    else:
+        prompt = sys.stdin.read()
+    prompt = prompt.strip()
+    if not prompt:
+        print("error: empty prompt", file=sys.stderr)
+        return 2
+
+    res = moa.run(prompt, target=args.target)
+    print()
+    print(f"# moa  cost ${res.cost_usd_total:.4f}, elapsed {res.elapsed_sec:.1f}s")
+    if res.final and res.final.text:
+        if args.out:
+            Path(args.out).write_text(res.final.text)
+            print(f"final paragraph → {args.out}")
+        else:
+            print()
+            print("---FINAL---")
+            print(res.final.text)
+    else:
+        print("error: aggregator produced no output", file=sys.stderr)
+        return 2
+
+    # Save full transcript
+    if args.out:
+        tx = Path(args.out + ".moa.json")
+        tx.write_text(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+        print(f"full transcript → {tx}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

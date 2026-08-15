@@ -1,0 +1,80 @@
+#!<home>/papers-net/.venv/bin/python
+"""PaperQA-lite — citation attribution check with ACTUAL paper grounding.
+
+Usage:
+  bin/paperqa-check <paper.tex> [--bib refs.bib] [--max-jury N]
+
+Difference from `bin/cite-jury`:
+  - cite-jury Stage 2 votes on bibtex metadata (title + authors).
+  - paperqa-check Stage 2 votes on the cited paper's actual ABSTRACT
+    (fetched from arXiv / CrossRef). Catches the dominant cite-hallucination
+    class: paper exists, but does not say what the citation is being used
+    for (Asai 2411.14199 OpenScholar reports %78-90 in GPT-4o).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lib import paperqa_lite, worker  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("tex_path")
+    p.add_argument("--bib", default=None)
+    p.add_argument("--max-jury", type=int, default=6)
+    args = p.parse_args()
+
+    if not Path(args.tex_path).is_file():
+        print(f"error: {args.tex_path} not found", file=sys.stderr)
+        return 2
+
+    worker.load_env()
+    report = paperqa_lite.verify_attributions(
+        args.tex_path, bib_path=args.bib,
+        max_jury_calls=args.max_jury,
+    )
+
+    prog = report["programmatic"]
+    print()
+    print("# stage 1 — programmatic existence")
+    print(f"  total: {prog['n_total']}  ✓ {prog['n_verified']}  ✗ {prog['n_unverified']}")
+    for r in prog["results"]:
+        if not r["verified"]:
+            note = "; ".join(r["notes"]) if r["notes"] else ""
+            print(f"  ✗ {r['key']:35s}  {note}")
+
+    print()
+    print(f"# stage 2 — grounded jury  (n={report['n_jury_calls']}, "
+          f"grounded={report['n_grounded']}, cost ${report['jury_cost_usd_total']:.3f})")
+    for a in report["attributions"]:
+        mark = {"YES": "✓", "PARTIAL": "≈", "NO": "✗",
+                "UNDECIDED": "?"}.get(a["jury_verdict"], "?")
+        tally = ",".join(f"{k}={v}" for k, v in a["jury_tally"].items()
+                         if v > 0 and k != "UNPARSEABLE")
+        gtag = (a["grounding_source"]
+                + (f":{a['grounding_arxiv_id']}" if a["grounding_arxiv_id"] else ""))
+        print(f"  {mark} {a['key']:30s} verdict={a['jury_verdict']:8s} "
+              f"({a['jury_confidence']:6s}) tally=[{tally}] grounding={gtag}")
+        if a["jury_verdict"] in ("NO", "PARTIAL"):
+            print(f"     claim: {a['claim'][:160]}")
+
+    out = Path(args.tex_path).with_suffix(".paperqa-check.json")
+    out.write_text(json.dumps(report, indent=2))
+    print()
+    print(f"full report → {out}")
+
+    bad = (prog["n_unverified"]
+           + sum(1 for a in report["attributions"]
+                 if a["jury_verdict"] in ("NO", "UNDECIDED")))
+    return 0 if bad == 0 else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

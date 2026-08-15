@@ -1,0 +1,71 @@
+#!<home>/papers-net/.venv/bin/python
+"""Run FaStfact atomic-claim factuality check on a paper.
+
+Usage:
+  bin/fastfact <paper.tex> [--sample N] [--paper KEY]
+  bin/fastfact pe                              # shorthand: papers/pe/main.tex
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+# Load .env
+env_path = ROOT / ".env"
+if env_path.exists():
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+from lib import fastfact   # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("paper", help="paper key (pe/a/b/c) or path to .tex")
+    ap.add_argument("--sample", type=int, default=12, help="sample size (default 12)")
+    ap.add_argument("--paper-key", default="", help="override paper key for record")
+    args = ap.parse_args()
+
+    arg = args.paper
+    if "/" not in arg and "." not in arg:
+        # shorthand: paper key
+        path = ROOT / "papers" / arg / "main.tex"
+        paper_key = arg
+    else:
+        path = Path(arg).resolve()
+        paper_key = args.paper_key or path.parent.name
+
+    if not path.exists():
+        print(f"ERROR: {path} not found", file=sys.stderr)
+        sys.exit(2)
+
+    print(f"[fastfact] running on {path} (paper={paper_key}, sample={args.sample})")
+    res = fastfact.check_paper(
+        str(path),
+        paper=paper_key,
+        sample_size=args.sample,
+        log=print,
+    )
+    print()
+    print(res.summary())
+    print()
+    no_examples = [v for v in res.verdicts if v.verdict == "NO"]
+    if no_examples:
+        print(f"=== {len(no_examples)} CONTRADICTED claims ===")
+        for cv in no_examples[:8]:
+            print(f"  ✗ {cv.claim[:120]}")
+            if cv.rationale:
+                print(f"      rationale: {cv.rationale[:200]}")
+
+
+if __name__ == "__main__":
+    main()
