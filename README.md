@@ -49,8 +49,9 @@ server/app.py      dashboard and API
 bin/               CLI: dispatch, tick, audit, cite-jury, cove-check, lean-pipeline…
 ```
 
-Scale at the time of extraction: ~2,300 runs across five providers
-(DeepSeek, GPT, Gemini, Claude, OpenRouter).
+Scale: 9,403 runs between May and July 2026 across five providers
+(DeepSeek, GPT, Gemini, Claude, OpenRouter), 4,817 of them successful.
+The pipeline stopped in July 2026.
 
 ## Why the verification layers exist
 
